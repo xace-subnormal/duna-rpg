@@ -4,6 +4,20 @@ Los sistemas de un RPG procedural por turnos, en un solo módulo de Duna: `rpg.d
 dibuja, no suena y no abre ventanas; usa solo la biblioteca estándar (`lists`), así que
 sirve igual en una computadora y en un teléfono, con el dibujo que quieras.
 
+## Instalar
+
+En la carpeta de tu juego:
+
+```sh
+dunac pkg init mi_juego         # si todavía no tiene duna.toml
+dunac pkg add github.com/xace-subnormal/duna-rpg
+```
+
+Y en el programa, `use "github.com/xace-subnormal/duna-rpg"`: todo queda con el prefijo
+`rpg.`. También puedes copiar `rpg.duna` a tu proyecto y escribir `use "rpg.duna"`.
+
+Para probarlo o cambiarlo, clona este repositorio y, en su carpeta:
+
 ```sh
 dunac test                      # las pruebas
 dunac run demo.duna -- 1234 1   # una partida en la consola (semilla y clase)
@@ -29,7 +43,7 @@ dunac run medir.duna -- 3 6000  # el jugador automático, para medir el equilibr
 El juego escribe `rpg.Pedidos` y lee `rpg.Partida` y `rpg.Sucesos`:
 
 ```
-use "rpg.duna"
+use "github.com/xace-subnormal/duna-rpg"
 
 arena Entrada { data Mando: rpg.Control = rpg.control }
 
