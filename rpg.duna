@@ -1,0 +1,1264 @@
+// rpg: los sistemas de un RPG procedural por turnos, en un solo módulo.
+//
+// De una semilla salen el mundo (biomas, pueblos, caminos), las mazmorras (salas y
+// cuevas), los monstruos, los objetos, la tienda, los encargos y los nombres. No dibuja,
+// no suena y no abre ventanas: eso es del juego, que lee Partida y reacciona a Sucesos.
+// Por eso anda igual en una computadora y en un teléfono, en 2D, en 3D o en la consola.
+//
+//     use "rpg.duna"
+//     init {
+//         load rpg.Motor
+//         rpg.Config = rpg.reglas_base() with { mazmorras: 6 }
+//         start rpg.jugar
+//         rpg.Pedidos = [rpg.Nueva(1234, 0)]      // semilla y clase
+//     }
+//
+// El juego pide cosas escribiendo Pedidos ([rpg.Hacer(rpg.Mover(1, 0))]) y el contenido
+// es una tabla (Reglas) que se cambia con with. Las partes del archivo:
+//
+//   1. azar y ruido          4. mapas                    7. el turno
+//   2. contenido (Reglas)    5. criaturas y objetos      8. controles
+//   3. nombres               6. la partida               9. datos y procesos
+//
+// Todo hasta la 8 son fn puras: la misma semilla y las mismas acciones dan siempre la
+// misma partida. También se pueden usar sueltas, sin cargar Motor.
+
+use lists
+
+// ================================================================== 1. azar y ruido
+
+// Mezcla los bits de un entero (SplitMix64).
+fn mezcla(z0: int) int = {
+    let z1 = z0 + -7046029254386353131
+    let z2 = bxor(z1, ushr(z1, 30)) * -4658895280553007687
+    let z3 = bxor(z2, ushr(z2, 27)) * -7723592293110705685
+    bxor(z3, ushr(z3, 31))
+}
+
+// Una semilla nueva a partir de otra y un número: nunca hace falta «avanzar» nada.
+fn semilla(s: int, k: int) int = mezcla(bxor(s, mezcla(k)))
+
+// Un entero de a a b (incluidos), el k-ésimo de la semilla s.
+fn dado(s: int, k: int, a: int, b: int) int = if b <= a { a } else { a + ushr(semilla(s, k), 1) % (b - a + 1) }
+
+fn suerte(s: int, k: int, por_ciento: int) bool = dado(s, k, 0, 99) < por_ciento
+
+fn en_punto(s: int, x: int, y: int) float = float(band(semilla(s, x * 73_856_093 + y * 19_349_663), 0xFFFF)) / 65535.0
+
+fn suave(t: float) float = t * t * (3.0 - 2.0 * t)
+fn entre(a: float, b: float, t: float) float = a + (b - a) * t
+
+// Ruido de valores entre 0 y 1, y la suma de cuatro octavas.
+fn ruido(s: int, x: float, y: float) float = {
+    let x0 = int(floor(x))
+    let y0 = int(floor(y))
+    let tx = suave(x - floor(x))
+    let ty = suave(y - floor(y))
+    entre(entre(en_punto(s, x0, y0), en_punto(s, x0 + 1, y0), tx), entre(en_punto(s, x0, y0 + 1), en_punto(s, x0 + 1, y0 + 1), tx), ty)
+}
+fn relieve(s: int, x: float, y: float) float =
+    ruido(s, x, y) * 0.5 + ruido(s + 1, x * 2.0, y * 2.0) * 0.27 + ruido(s + 2, x * 4.0, y * 4.0) * 0.15 + ruido(s + 3, x * 8.0, y * 8.0) * 0.08
+
+fn signo(x: int) int = if x > 0 { 1 } else if x < 0 { -1 } else { 0 }
+
+// ================================================================== 2. contenido
+
+type Atributos { fuerza: int, agilidad: int, mente: int, vigor: int }
+
+// Qué hace una habilidad. Apuntan solas al enemigo más cercano a la vista.
+type Efecto { Golpe, Rayo, Nova, Cura }
+type Habilidad { nombre: string, efecto: Efecto, costo: int, poder: int, alcance: int }   // poder en % del ataque
+
+type Clase { nombre: string, descripcion: string, at: Atributos, habilidades: []int, arma: int, armadura: int }    // posiciones en Reglas
+
+// donde: 0 en todas partes, 1 en el mundo, 2 en las mazmorras.
+// velocidad: turnos de cada 100 en que actúa.
+type Especie { nombre: string, vida: int, ataque: int, defensa: int, exp: int, nivel: int, donde: int, alcance: int, velocidad: int, veneno: int }
+
+// Los tipos de objeto. Los cuatro primeros se equipan, cada uno en su ranura.
+const ARMA: int = 0
+const ARMADURA: int = 1
+const ESCUDO: int = 2
+const ANILLO: int = 3
+const POCION: int = 4
+const ELIXIR: int = 5
+const PERGAMINO: int = 6
+
+type Base { nombre: string, tipo: int, poder: int, nivel: int, precio: int, peso: int }
+type Afijo { texto: string, at: Atributos, poder: int }
+
+type Reglas {
+    clases: []Clase
+    habilidades: []Habilidad
+    especies: []Especie
+    jefes: []string            // el nombre del jefe de cada mazmorra (se repiten)
+    objetos: []Base
+    adjetivos: []Afijo         // «Espada feroz»: que valgan para los dos géneros
+    apellidos: []Afijo         // «... de la noche»
+    silabas: []string          // para inventar nombres
+    finales: []string
+    dichos: []string           // lo que comenta la gente
+    pueblos: int               // al menos 1; con las mazmorras, hasta 25
+    mazmorras: int             // al menos 1
+    pisos: int                 // de la primera mazmorra; cada una tiene uno más
+    dificultad: int            // el ataque de los enemigos, en %: 100 es lo normal
+    muerte_definitiva: bool    // si no, se vuelve al pueblo con menos oro
+}
+
+fn at(f: int, a: int, m: int, v: int) Atributos = Atributos(f, a, m, v)
+
+// Un contenido completo de fantasía, para jugar tal cual o cambiar por partes con with.
+fn reglas_base() Reglas = Reglas(
+    clases: [
+        Clase("Guerrero", "Aguanta y pega fuerte de cerca", at(9, 5, 3, 9), [0, 3, 4], 0, 6),
+        Clase("Hechicero", "Fragil, pero mata de lejos", at(3, 4, 8, 5), [1, 2, 4], 4, 5),
+        Clase("Exploradora", "Rapida, con golpes criticos", at(5, 8, 4, 5), [5, 0, 4], 1, 5),
+    ],
+    habilidades: [
+        Habilidad("Tajo", Golpe, 4, 200, 1),
+        Habilidad("Fuego", Rayo, 4, 170, 7),
+        Habilidad("Estallido", Nova, 9, 160, 3),
+        Habilidad("Torbellino", Nova, 6, 120, 1),
+        Habilidad("Curar", Cura, 8, 35, 0),
+        Habilidad("Flecha", Rayo, 3, 140, 8),
+    ],
+    especies: [
+        Especie("Rata", 8, 5, 0, 4, 1, 0, 1, 100, 0),
+        Especie("Baba", 14, 4, 1, 5, 1, 0, 1, 60, 0),
+        Especie("Lobo", 13, 7, 1, 8, 2, 1, 1, 100, 0),
+        Especie("Trasgo", 15, 7, 2, 9, 2, 0, 1, 90, 0),
+        Especie("Araña", 13, 6, 1, 11, 3, 2, 1, 100, 3),
+        Especie("Bandido", 18, 8, 3, 13, 3, 1, 5, 80, 0),
+        Especie("Esqueleto", 20, 9, 3, 14, 4, 2, 1, 90, 0),
+        Especie("Brujo", 16, 10, 2, 18, 5, 2, 6, 70, 0),
+        Especie("Oso", 32, 11, 3, 20, 5, 1, 1, 80, 0),
+        Especie("Espectro", 22, 11, 6, 24, 7, 2, 1, 100, 0),
+        Especie("Ogro", 42, 13, 4, 30, 8, 0, 1, 70, 0),
+        Especie("Basilisco", 34, 13, 7, 36, 10, 0, 1, 80, 5),
+        Especie("Demonio", 44, 15, 7, 48, 12, 2, 5, 80, 0),
+    ],
+    jefes: ["Rey Trasgo", "Madre de Arañas", "Conde Hueso", "Señor del Abismo"],
+    objetos: [
+        Base("Espada", ARMA, 4, 1, 30, 5),
+        Base("Arco", ARMA, 3, 1, 28, 4),
+        Base("Hacha", ARMA, 6, 3, 60, 4),
+        Base("Mandoble", ARMA, 9, 6, 130, 3),
+        Base("Baston", ARMA, 3, 1, 28, 4),
+        Base("Tunica", ARMADURA, 2, 1, 22, 5),
+        Base("Cuero", ARMADURA, 3, 2, 40, 5),
+        Base("Malla", ARMADURA, 5, 4, 90, 4),
+        Base("Coraza", ARMADURA, 8, 7, 170, 3),
+        Base("Broquel", ESCUDO, 1, 1, 18, 4),
+        Base("Escudo", ESCUDO, 3, 4, 65, 4),
+        Base("Anillo", ANILLO, 0, 2, 55, 4),
+        Base("Pocion", POCION, 45, 1, 14, 22),
+        Base("Elixir", ELIXIR, 50, 1, 16, 12),
+        Base("Pergamino de regreso", PERGAMINO, 0, 1, 25, 6),
+    ],
+    adjetivos: [
+        Afijo("feroz", at(2, 0, 0, 0), 1), Afijo("agil", at(0, 2, 0, 0), 0), Afijo("sutil", at(0, 1, 2, 0), 0),
+        Afijo("vital", at(0, 0, 0, 2), 0), Afijo("brutal", at(3, 0, 0, 1), 1), Afijo("noble", at(1, 1, 1, 1), 0),
+        Afijo("terrible", at(0, 0, 0, 0), 3),
+    ],
+    apellidos: [
+        Afijo("del zorro", at(0, 3, 0, 0), 0), Afijo("del oso", at(1, 0, 0, 3), 0), Afijo("de la noche", at(0, 2, 2, 0), 0),
+        Afijo("del sabio", at(0, 0, 4, 0), 0), Afijo("de la guerra", at(3, 0, 0, 0), 2), Afijo("del alba", at(1, 1, 1, 2), 0),
+    ],
+    silabas: ["bra", "cal", "dor", "el", "fa", "gor", "ira", "ka", "lu", "mor", "na", "or", "pe", "ra", "sil", "tar", "ul", "ven", "xa", "zo"],
+    finales: ["dan", "ria", "mir", "nor", "lia", "gast", "vel", "thas", "ro", "na"],
+    dichos: [
+        "Cuando ves un cofre, mira antes quien lo cuida.",
+        "Las fuentes curan, pero una sola vez.",
+        "Con un pergamino vuelves al pueblo de un salto.",
+        "Los caminos siempre llevan a algun lado.",
+        "Cuanto mas lejos, peores son los bichos.",
+    ],
+    pueblos: 3,
+    mazmorras: 4,
+    pisos: 2,
+    dificultad: 100,
+    muerte_definitiva: false,
+)
+
+// ================================================================== 3. nombres
+
+fn nombre(r: Reglas, s: int) string = {
+    let n = dado(s, 0, 1, 2)
+    let cuerpo = range(n) |> map(i => r.silabas[dado(s, i + 1, 0, len(r.silabas) - 1)]) |> join("")
+    let t = cuerpo + r.finales[dado(s, 9, 0, len(r.finales) - 1)]
+    upper(t[0]) + t[1:]
+}
+
+fn nombre_mazmorra(r: Reglas, s: int, i: int) string = {
+    let clases = ["Cripta", "Caverna", "Fortaleza", "Mina"]
+    "{clases[i % 4]} de {nombre(r, semilla(s, 900 + i))}"
+}
+fn nombre_pueblo(r: Reglas, s: int, i: int) string = nombre(r, semilla(s, 700 + i))
+fn nombre_jefe(r: Reglas, i: int) string = r.jefes[i % len(r.jefes)]
+
+// ================================================================== 4. mapas
+
+// Lo que puede haber en una celda.
+const ROCA: int = 0
+const AGUA: int = 1
+const ARENA: int = 2
+const PASTO: int = 3
+const ARBOL: int = 4
+const MONTE: int = 5
+const NIEVE: int = 6
+const PANTANO: int = 7
+const CAMINO: int = 8
+const PUENTE: int = 9
+const PISO: int = 10
+const MURO: int = 11
+const PUERTA: int = 12
+const BAJADA: int = 13
+const SUBIDA: int = 14
+const COFRE: int = 15
+const VACIO: int = 16      // un cofre ya abierto
+const ENTRADA: int = 17
+const FUENTE: int = 18
+const SECA: int = 19       // una fuente ya usada
+const PARED: int = 20      // de una casa
+const TECHO: int = 21
+const PORTAL: int = 22     // la puerta de una casa (de adorno)
+const CLASES_CELDA: int = 23
+
+const pisables: []bool = [false, false, true, true, false, false, true, true, true, true, true, false, true, true, true, false, false, true, false, false, false, false, false]
+const opacas: []bool = [true, false, false, false, false, true, false, false, false, false, false, true, true, false, false, false, false, false, false, false, true, true, true]
+
+fn se_pisa(c: u8) bool = pisables[int(c)]
+fn tapa(c: u8) bool = opacas[int(c)]
+fn lleva(c: u8) bool = int(c) == BAJADA or int(c) == SUBIDA or int(c) == ENTRADA    // pisarla cambia de lugar
+
+type Rol { Aldeano, Mercader, Curandera, Alcalde }
+type Persona { nombre: string, rol: Rol, x: int, y: int, pueblo: int }
+type Sitio { x: int, y: int, pueblo: bool, indice: int, nombre: string }
+
+// lugar: 0 es el mundo; (mazmorra + 1) * 100 + piso, un piso (desde 1) de una mazmorra.
+type Mapa { lugar: int, ancho: int, alto: int, celdas: []u8, nombre: string, sitios: []Sitio, gente: []Persona, x: int, y: int }
+
+fn celda(m: Mapa, x: int, y: int) u8 = if x < 0 or y < 0 or x >= m.ancho or y >= m.alto { u8(0) } else { m.celdas[y * m.ancho + x] }
+fn poner(celdas: []u8, cambios: [](int, int)) []u8 = fold(cambios, celdas, (t, c) => t with [c.0: u8(c.1)])
+fn mazmorra_de(lugar: int) int = lugar / 100 - 1
+fn piso_de(lugar: int) int = lugar % 100
+fn lugar_de(mazmorra: int, piso: int) int = (mazmorra + 1) * 100 + piso
+fn pisos_de(r: Reglas, mazmorra: int) int = r.pisos + mazmorra
+
+// La distancia en pasos desde la celda o a todas las demás (-1: no se llega). Las que
+// cambian de lugar cuentan como paredes, para no atravesarlas camino a otra parte.
+// Búsqueda a lo ancho en un solo fold: el slice tiene las distancias, después la cola,
+// después el largo de la cola y una posición de descarte.
+fn distancias(m: Mapa, o: int) []int = {
+    let n = len(m.celdas)
+    let w = m.ancho
+    let nada = n * 2 + 1
+    let ini: []int = range(n * 2 + 2) |> map(i => if i == o { 0 } else if i == n { o } else if i == n * 2 { 1 } else { -1 })
+    let fin = fold(range(n), ini, (t, k) => if k >= t[n * 2] { t } else {
+        let c = t[n + k]
+        let d = t[c] + 1
+        let q = t[n * 2]
+        let borde = c < w or c >= n - w
+        let a = not borde and libre(m, c - w) and t[c - w] < 0
+        let b = not borde and libre(m, c + w) and t[c + w] < 0
+        let e = not borde and libre(m, c - 1) and t[c - 1] < 0
+        let f = not borde and libre(m, c + 1) and t[c + 1] < 0
+        let qa = q + if a { 1 } else { 0 }
+        let qb = qa + if b { 1 } else { 0 }
+        let qe = qb + if e { 1 } else { 0 }
+        let qf = qe + if f { 1 } else { 0 }
+        t with [
+            (if a { c - w } else { nada }): d, (if a { n + q } else { nada }): c - w,
+            (if b { c + w } else { nada }): d, (if b { n + qa } else { nada }): c + w,
+            (if e { c - 1 } else { nada }): d, (if e { n + qb } else { nada }): c - 1,
+            (if f { c + 1 } else { nada }): d, (if f { n + qe } else { nada }): c + 1,
+            (n * 2): qf,
+        ]
+    })
+    fin[:n]
+}
+private fn libre(m: Mapa, i: int) bool = se_pisa(m.celdas[i]) and not lleva(m.celdas[i])
+
+// ¿Se ve (x1, y1) desde (x0, y0)? Una línea recta de celdas que no tapen.
+fn se_ve(m: Mapa, x0: int, y0: int, x1: int, y1: int) bool = {
+    let n = max(abs(x1 - x0), abs(y1 - y0))
+    mirar(m, x0, y0, x1 - x0, y1 - y0, n, 1)
+}
+private fn mirar(m: Mapa, x: int, y: int, dx: int, dy: int, n: int, k: int) bool =
+    if k >= n { true } else if tapa(celda(m, x + redondo(dx * k, n), y + redondo(dy * k, n))) { false } else { mirar(m, x, y, dx, dy, n, k + 1) }
+private fn redondo(a: int, n: int) int = if a >= 0 { (a * 2 + n) / (n * 2) } else { -((-a * 2 + n) / (n * 2)) }
+
+// ------------------------------------------------------------------ el mundo
+
+private fn sectores(n: int) int = if n <= 4 { 2 } else if n <= 9 { 3 } else if n <= 16 { 4 } else { 5 }
+fn lado_mundo(r: Reglas) int = sectores(r.pueblos + r.mazmorras) * 32
+
+// Los pueblos y las mazmorras, uno por sector de 32 × 32. El primer pueblo es donde se
+// empieza, y las mazmorras van de la más cercana (fácil) a la más lejana.
+fn sitios(r: Reglas, s: int) []Sitio = {
+    let k = sectores(r.pueblos + r.mazmorras)
+    let orden = sort_by(range(k * k), i => semilla(s, 40 + i))
+    let puntos = orden |> map(i => (i % k * 32 + 16 + dado(s, 100 + i, -4, 4), i / k * 32 + 16 + dado(s, 200 + i, -4, 4)))
+    let casa = puntos[0]
+    let lejos = sort_by(puntos[1:r.pueblos + r.mazmorras], p => abs(p.0 - casa.0) + abs(p.1 - casa.1))
+    // Los demás pueblos, repartidos parejo entre las mazmorras.
+    let n = len(lejos)
+    let marcados: []bool = range(n) |> map(i => (i + 1) * (r.pueblos - 1) / n > i * (r.pueblos - 1) / n)
+    let otros = range(n) |> map(i => {
+        let q = range(i) |> filter(j => marcados[j] == marcados[i]) |> count
+        let indice = if marcados[i] { q + 1 } else { q }
+        Sitio(lejos[i].0, lejos[i].1, marcados[i], indice, if marcados[i] { nombre_pueblo(r, s, indice) } else { nombre_mazmorra(r, s, indice) })
+    })
+    [Sitio(casa.0, casa.1, true, 0, nombre_pueblo(r, s, 0))] + otros
+}
+
+private fn bioma(s: int, lado: int, x: int, y: int) int = {
+    let u = float(x) / 14.0
+    let v = float(y) / 14.0
+    let borde = float(min(min(x, y), min(lado - 1 - x, lado - 1 - y)))
+    let a = relieve(s, u, v) - max(0.0, 7.0 - borde) * 0.07
+    let h = relieve(s + 50, u + 9.0, v)
+    if borde < 1.0 or a < 0.34 { AGUA } else if a < 0.385 { ARENA } else if a > 0.72 { NIEVE } else if a > 0.645 { MONTE }
+        else if h > 0.6 and a < 0.45 { PANTANO }
+        else if h > 0.5 and en_punto(s + 60, x, y) < (h - 0.42) * 3.2 { ARBOL }
+        else if en_punto(s + 61, x, y) < 0.025 { ARBOL } else { PASTO }
+}
+
+// Un sendero que serpentea de un punto a otro: de a un paso, así siempre conecta.
+private fn sendero(s: int, x: int, y: int, bx: int, by: int, w: int, ya: []int) []int = {
+    let aqui = ya + [y * w + x]
+    if x == bx and y == by { aqui } else {
+        let por_x = if y == by { true } else if x == bx { false } else { ruido(s, float(x) / 5.0, float(y) / 5.0) > 0.5 }
+        if por_x { sendero(s, x + signo(bx - x), y, bx, by, w, aqui) } else { sendero(s, x, y + signo(by - y), bx, by, w, aqui) }
+    }
+}
+
+const casas: [](int, int) = [(-7, -5), (3, -5), (-7, 2), (3, 2)]
+
+private fn planta_pueblo(p: Sitio, w: int) [](int, int) = {
+    let suelo: [](int, int) = range(17 * 15) |> map(i => {
+        let x = i % 17 - 8
+        let y = i / 17 - 7
+        ((p.y + y) * w + p.x + x, if x == 0 or y == 0 or y == 1 or y == 6 { CAMINO } else { PASTO })
+    })
+    let muros: [](int, int) = range(4 * 15) |> map(i => {
+        let c = casas[i / 15]
+        let x = i % 15 % 5
+        let y = i % 15 / 5
+        ((p.y + c.1 + y) * w + p.x + c.0 + x, if y < 2 { TECHO } else if x == 2 { PORTAL } else { PARED })
+    })
+    suelo + muros + [(p.y * w + p.x, FUENTE)]
+}
+
+private fn planta_entrada(p: Sitio, w: int) [](int, int) =
+    range(9) |> map(i => ((p.y + i / 3 - 1) * w + p.x + i % 3 - 1, if i == 4 { ENTRADA } else { CAMINO }))
+
+private fn vecinos_de(r: Reglas, s: int, p: Sitio) []Persona = range(4) |> map(i => {
+    let c = casas[i]
+    let rol = if i == 0 { Alcalde } else if i == 1 { Mercader } else if i == 2 { Curandera } else { Aldeano }
+    Persona(nombre(r, semilla(s, 5000 + p.indice * 10 + i)), rol, p.x + c.0 + 2, p.y + c.1 + 3, p.indice)
+})
+
+fn mundo(r: Reglas, s: int) Mapa = {
+    let w = lado_mundo(r)
+    let ps = sitios(r, s)
+    let tierra: []u8 = range(w * w) |> map(i => u8(bioma(s, w, i % w, i / w)))
+    let sendas: []int = range(1, len(ps)) |> fold([], (acc, i) => {
+        let a = ps[i]
+        let b = min_by(ps[:i], q => abs(q.x - a.x) + abs(q.y - a.y))
+        acc + sendero(s + 70, a.x, a.y + 1, b.x, b.y + 1, w, [])
+    })
+    let con_sendas = poner(tierra, sendas |> map(i => (i, if int(tierra[i]) == AGUA { PUENTE } else { CAMINO })))
+    let plantas: [](int, int) = ps |> fold([], (acc, p) => acc + if p.pueblo { planta_pueblo(p, w) } else { planta_entrada(p, w) })
+    let gente: []Persona = ps |> filter(p => p.pueblo) |> fold([], (acc, p) => acc + vecinos_de(r, s, p))
+    Mapa(0, w, w, poner(con_sendas, plantas), "Tierras de {nombre(r, semilla(s, 600))}", ps, gente, ps[0].x, ps[0].y + 1)
+}
+
+// ------------------------------------------------------------------ las mazmorras
+
+const ANCHO_M: int = 48
+const ALTO_M: int = 36
+
+private type Sala { x: int, y: int, w: int, h: int }
+private fn centro(a: Sala) (int, int) = (a.x + a.w / 2, a.y + a.h / 2)
+
+// Un pasillo en L entre dos centros.
+private fn pasillo(a: (int, int), b: (int, int), por_x: bool) []int = {
+    let codo = if por_x { (b.0, a.1) } else { (a.0, b.1) }
+    tramo(a, codo) + tramo(codo, b)
+}
+private fn tramo(a: (int, int), b: (int, int)) []int = {
+    let n = abs(b.0 - a.0) + abs(b.1 - a.1)
+    range(n + 1) |> map(i => (a.1 + signo(b.1 - a.1) * i) * ANCHO_M + a.0 + signo(b.0 - a.0) * i)
+}
+
+// Un paso del autómata que convierte ruido en cuevas.
+private fn erosion(t: []u8) []u8 = range(len(t)) |> map(i => {
+    let x = i % ANCHO_M
+    let y = i / ANCHO_M
+    if x == 0 or y == 0 or x == ANCHO_M - 1 or y == ALTO_M - 1 { u8(MURO) } else {
+        let n = range(9) |> filter(k => int(t[i + (k / 3 - 1) * ANCHO_M + k % 3 - 1]) == MURO) |> count
+        if n >= 5 { u8(MURO) } else { u8(PISO) }
+    }
+})
+
+// Las celdas a las que se llega y que tienen sitio alrededor: algo que estorba puesto
+// ahí nunca corta el paso.
+private fn despejadas(m: Mapa, d: []int) []int = range(len(m.celdas)) |> filter(i => d[i] > 4 and int(m.celdas[i]) == PISO
+        and (range(9) |> filter(k => int(m.celdas[i + (k / 3 - 1) * m.ancho + k % 3 - 1]) != PISO) |> count) == 0)
+
+fn piso(r: Reglas, s0: int, lugar: int) Mapa = {
+    let s = semilla(s0, lugar)
+    let maz = mazmorra_de(lugar)
+    let salas: []Sala = range(12) |> map(i => {
+        let w = dado(s, i * 4, 5, 9)
+        let h = dado(s, i * 4 + 1, 5, 9)
+        Sala(i % 4 * 12 + 1 + dado(s, i * 4 + 2, 0, 10 - w), i / 4 * 12 + 1 + dado(s, i * 4 + 3, 0, 10 - h), w, h)
+    })
+    let cueva = maz % 4 == 1 or (maz % 4 == 3 and piso_de(lugar) % 2 == 0)
+    // Cada sala se une a la de la izquierda o a la de arriba (un árbol: todo conecta), y
+    // algunas, a las dos.
+    let uniones: []int = range(1, 12) |> fold([], (acc, i) => {
+        let izq = i % 4 > 0
+        let arr = i >= 4
+        let las_dos = izq and arr and suerte(s, 300 + i, 35)
+        let por_izq = izq and (not arr or suerte(s, 320 + i, 50))
+        let a = centro(salas[i])
+        let g = suerte(s, 340 + i, 50)
+        let nada: []int = []
+        acc + (if por_izq or las_dos { pasillo(a, centro(salas[i - 1]), g) } else { nada })
+            + (if (not por_izq) or las_dos { pasillo(a, centro(salas[i - 4]), g) } else { nada })
+    })
+    let macizo: []u8 = if cueva {
+        let grano: []u8 = range(ANCHO_M * ALTO_M) |> map(i => u8(if suerte(s, 1000 + i, 44) { MURO } else { PISO }))
+        erosion(erosion(erosion(erosion(grano))))
+    } else {
+        range(ANCHO_M * ALTO_M) |> map(i => {
+            let x = i % ANCHO_M
+            let y = i / ANCHO_M
+            let a = salas[y / 12 * 4 + x / 12]
+            u8(if x >= a.x and x < a.x + a.w and y >= a.y and y < a.y + a.h { PISO } else { MURO })
+        })
+    }
+    let hueco = poner(macizo, uniones |> map(i => (i, PISO)))
+    // Una puerta: un pasillo recto que sale de una sala.
+    let puertas = if cueva { [] } else {
+        uniones |> filter(i => int(macizo[i]) == MURO and es_vano(hueco, macizo, i) and suerte(s, 5000 + i, 60)) |> map(i => (i, PUERTA))
+    }
+    let base = Mapa(lugar, ANCHO_M, ALTO_M, poner(hueco, puertas), "{nombre_mazmorra(r, s0, maz)}, piso {piso_de(lugar)}", [], [], 0, 0)
+    let llegada = centro(salas[dado(s, 900, 0, 11)])
+    let origen = llegada.1 * ANCHO_M + llegada.0
+    let d = distancias(base, origen)
+    let fondo = max_by(salas |> map(a => centro(a)), c => d[c.1 * ANCHO_M + c.0])
+    let final = piso_de(lugar) >= pisos_de(r, maz)
+    let abajo = fondo.1 * ANCHO_M + fondo.0
+    let lugares = despejadas(base, d) |> filter(i => abs(i % ANCHO_M - fondo.0) + abs(i / ANCHO_M - fondo.1) > 3)
+    // Separados entre sí, para que dos juntos tampoco cierren nada.
+    let elegidos: []int = range(24) |> fold([], (acc, k) => if len(lugares) == 0 { acc } else {
+        let c = lugares[dado(s, 700 + k, 0, len(lugares) - 1)]
+        if lists.any(acc, o => abs(o % ANCHO_M - c % ANCHO_M) + abs(o / ANCHO_M - c / ANCHO_M) < 4) { acc } else { acc + [c] }
+    })
+    let cofres = dado(s, 901, 2, 4)
+    let cosas = range(min(len(elegidos), cofres + 1)) |> map(k => (elegidos[k], if k < cofres { COFRE } else { FUENTE }))
+    let escaleras = [(origen, SUBIDA), (abajo, if final { PISO } else { BAJADA })]
+    base with { celdas: poner(base.celdas, cosas + escaleras), x: llegada.0, y: llegada.1, sitios: [Sitio(fondo.0, fondo.1, false, maz, "")] }
+}
+
+private fn es_vano(h: []u8, macizo: []u8, i: int) bool = {
+    let x = i % ANCHO_M
+    let y = i / ANCHO_M
+    if x < 2 or y < 2 or x > ANCHO_M - 3 or y > ALTO_M - 3 { false } else {
+        let n = int(h[i - ANCHO_M]) == MURO
+        let sur = int(h[i + ANCHO_M]) == MURO
+        let o = int(h[i - 1]) == MURO
+        let e = int(h[i + 1]) == MURO
+        (n and sur and not o and not e and (int(macizo[i - 1]) == PISO or int(macizo[i + 1]) == PISO))
+            or (o and e and not n and not sur and (int(macizo[i - ANCHO_M]) == PISO or int(macizo[i + ANCHO_M]) == PISO))
+    }
+}
+
+fn generar(r: Reglas, s: int, lugar: int) Mapa = if lugar == 0 { mundo(r, s) } else { piso(r, s, lugar) }
+
+// ================================================================== 5. criaturas y objetos
+
+// id: no cambia mientras vive (sirve para seguirla de un turno a otro). jefe: la
+// mazmorra que manda, o -1.
+type Criatura { id: int, especie: int, nivel: int, vida: int, x: int, y: int, despierta: bool, jefe: int }
+
+// tipo -1: ninguno (una ranura vacía).
+type Objeto { nombre: string, tipo: int, poder: int, at: Atributos, rareza: int, precio: int }
+type Caido { x: int, y: int, oro: int, cosa: Objeto }
+
+const nada_puesto: Objeto = Objeto("", -1, 0, Atributos(0, 0, 0, 0), 0, 0)
+const rarezas: []string = ["comun", "magico", "raro", "legendario"]
+
+fn vida_de(r: Reglas, c: Criatura) int = r.especies[c.especie].vida * (100 + (c.nivel - 1) * 24) / 100 * if c.jefe >= 0 { 4 } else { 1 }
+fn ataque_de(r: Reglas, c: Criatura) int = r.especies[c.especie].ataque * (100 + (c.nivel - 1) * 19) / 100 * (if c.jefe >= 0 { 125 } else { 100 }) / 100 * r.dificultad / 100
+fn defensa_de(r: Reglas, c: Criatura) int = r.especies[c.especie].defensa + c.nivel / 2
+fn exp_de(r: Reglas, c: Criatura) int = r.especies[c.especie].exp * (100 + (c.nivel - 1) * 15) / 100 * if c.jefe >= 0 { 8 } else { 1 }
+fn nombre_criatura(r: Reglas, c: Criatura) string = if c.jefe >= 0 { nombre_jefe(r, c.jefe) } else { r.especies[c.especie].nombre }
+
+// Una especie que viva ahí a ese nivel; las fuertes salen más cuando ya tocan.
+fn elegir_especie(r: Reglas, s: int, nivel: int, en_mundo: bool) int = {
+    let ajeno = if en_mundo { 2 } else { 1 }
+    let sirven = range(len(r.especies)) |> filter(i => r.especies[i].nivel <= nivel and r.especies[i].donde != ajeno)
+    let ultimas = if len(sirven) > 5 { sirven[len(sirven) - 5:] } else { sirven }
+    if len(ultimas) == 0 { 0 } else { ultimas[dado(s, 1, 0, len(ultimas) - 1)] }
+}
+
+fn criatura(r: Reglas, s: int, id: int, especie: int, nivel: int, x: int, y: int, jefe: int) Criatura = {
+    let c = Criatura(id, especie, nivel, 1, x, y, false, jefe)
+    c with { vida: vida_de(r, c) }
+}
+
+private fn sumar_at(xs: []Afijo) Atributos = fold(xs, at(0, 0, 0, 0), (a, x) => a + x.at)
+
+// Un objeto al azar para ese nivel. mejora sube la rareza (cofres y jefes).
+fn objeto(r: Reglas, s: int, nivel: int, mejora: int) Objeto = {
+    let sirven = r.objetos |> filter(b => b.nivel <= nivel)
+    let total = sirven |> map(b => b.peso) |> sum
+    let tiro = dado(s, 1, 0, max(total - 1, 0))
+    // El primero cuya suma de pesos pasa el tiro.
+    let cual = fold(range(len(sirven)), (0, 0), (a, i) => if a.1 > tiro { a } else { (i, a.1 + sirven[i].peso) })
+    if len(sirven) == 0 { nada_puesto } else { forjar(r, s, sirven[cual.0], nivel, mejora) }
+}
+
+fn forjar(r: Reglas, s: int, b: Base, nivel: int, mejora: int) Objeto = if b.tipo > ANILLO {
+    Objeto(b.nombre, b.tipo, b.poder, at(0, 0, 0, 0), 0, b.precio)
+} else {
+    let t = dado(s, 2, 0, 99) + mejora
+    let rareza = if t < 58 and b.tipo != ANILLO { 0 } else if t < 86 { 1 } else if t < 97 { 2 } else { 3 }
+    let nada: []Afijo = []
+    let adj = if rareza >= 1 { [r.adjetivos[dado(s, 3, 0, len(r.adjetivos) - 1)]] } else { nada }
+    let ape = if rareza >= 2 { [r.apellidos[dado(s, 4, 0, len(r.apellidos) - 1)]] } else { nada }
+    let af = adj + ape
+    let extra = at(0, 0, 0, 0) with { fuerza: rareza / 3 * 2, agilidad: rareza / 3 * 2, mente: rareza / 3 * 2, vigor: rareza / 3 * 2 }
+    let sufijos = af |> map(a => " " + a.texto) |> join("")
+    let poder = if b.tipo == ANILLO { 0 } else { b.poder + nivel / 3 + rareza + (af |> map(a => a.poder) |> sum) }
+    Objeto(b.nombre + sufijos, b.tipo, poder, sumar_at(af) + extra, rareza, b.precio * (rareza * 2 + 2) / 2 + nivel * 3)
+}
+
+fn describir(o: Objeto) string = {
+    let a = o.at
+    let partes = [
+        if o.tipo == ARMA { "Ataque +{o.poder}" } else if o.tipo == ARMADURA or o.tipo == ESCUDO { "Defensa +{o.poder}" }
+            else if o.tipo == POCION { "Cura {o.poder} % de la vida" } else if o.tipo == ELIXIR { "Da {o.poder} % de la energia" }
+            else if o.tipo == PERGAMINO { "Vuelve al primer pueblo" } else { "" },
+        if a.fuerza > 0 { "Fue +{a.fuerza}" } else { "" }, if a.agilidad > 0 { "Agi +{a.agilidad}" } else { "" },
+        if a.mente > 0 { "Men +{a.mente}" } else { "" }, if a.vigor > 0 { "Vig +{a.vigor}" } else { "" },
+    ]
+    partes |> filter(p => p != "") |> join("  ")
+}
+
+// ================================================================== 6. la partida
+
+type Encargo { Matar(especie: int), Bajar(mazmorra: int, piso: int), Vencer(mazmorra: int) }
+type Mision { que: Encargo, pueblo: int, van: int, meta: int, oro: int, exp: int, cobrada: bool }
+
+type Zona { criaturas: []Criatura, suelo: []Caido, visto: []int }
+
+// Lo que se guarda. El mapa no: vuelve a salir de la semilla, y encima van los cambios.
+type Estado {
+    semilla: int, azar: int, turno: int, lugar: int
+    x: int, y: int
+    nombre: string, clase: int, nivel: int, exp: int, puntos: int, at: Atributos
+    vida: int, energia: int, oro: int, veneno: int, bajas: int
+    bolsa: []Objeto, equipo: []Objeto
+    criaturas: []Criatura, suelo: []Caido, visto: []int
+    zonas: [int: Zona]                 // los otros lugares, como quedaron
+    cambios: [(int, int): int]         // (lugar, celda): lo que hay ahora
+    misiones: []Mision, registro: []string
+    muerto: bool, ganado: bool
+}
+
+// Lo que pasó en un turno, en orden: para animar, sonar o agregar reglas propias.
+// x, y es la celda donde está la criatura.
+type Suceso {
+    Golpeo(id: int, criatura: string, golpe: int, critico: bool, x: int, y: int)
+    Mato(id: int, criatura: string, jefe: bool, x: int, y: int)
+    Ataco(id: int, criatura: string, golpe: int, x: int, y: int)    // 0: lo esquivaste
+    Herido(golpe: int)             // el total del turno, con el veneno
+    Subio(nivel: int)
+    Recogio(cosa: string)
+    Abrio
+    Bebio
+    Lanzo(habilidad: int)          // su posición en Reglas.habilidades
+    Llego(lugar: int)
+    Hablo(persona: string)
+    Cumplio(encargo: string)
+    Pago
+    Murio
+    Gano
+}
+
+type Juego { e: Estado, m: Mapa, luz: []u8, charla: int, sucesos: []Suceso }
+
+const TAM_BOLSA: int = 21
+
+fn puestos(e: Estado) Atributos = fold(e.equipo, e.at, (a, o) => a + o.at)
+fn poder_en(e: Estado, tipo: int) int = e.equipo |> filter(o => o.tipo == tipo) |> map(o => o.poder) |> sum
+fn vida_max(e: Estado) int = 16 + puestos(e).vigor * 4 + e.nivel * 4
+fn energia_max(e: Estado) int = 8 + puestos(e).mente * 3 + e.nivel
+fn ataque(e: Estado) int = puestos(e).fuerza + poder_en(e, ARMA) + e.nivel / 2
+fn magia(e: Estado) int = puestos(e).mente + poder_en(e, ARMA) + e.nivel / 2
+fn punteria(e: Estado) int = puestos(e).agilidad + poder_en(e, ARMA) + e.nivel / 2
+fn defensa(e: Estado) int = poder_en(e, ARMADURA) + poder_en(e, ESCUDO) + puestos(e).agilidad / 3
+fn critico(e: Estado) int = min(4 + puestos(e).agilidad * 3 / 2, 60)
+fn exp_para(nivel: int) int = 20 * nivel + 9 * (nivel - 1) * nivel
+
+fn bit(b: []int, i: int) bool = band(ushr(b[i / 64], i % 64), 1) == 1
+
+// Qué tan peligroso es un punto: en el mundo, según lo lejos del primer pueblo.
+fn nivel_en(r: Reglas, m: Mapa, x: int, y: int) int = if m.lugar > 0 { mazmorra_de(m.lugar) * 3 + piso_de(m.lugar) } else {
+    1 + (abs(x - m.x) + abs(y - m.y)) / 22
+}
+
+fn en_pueblo(m: Mapa, x: int, y: int) bool = m.sitios |> filter(p => p.pueblo and abs(p.x - x) <= 10 and abs(p.y - y) <= 9) |> count > 0
+
+fn poblar(r: Reglas, m: Mapa, s: int, x: int, y: int) Zona = {
+    let d = distancias(m, y * m.ancho + x)
+    let sitios_libres = range(len(d)) |> filter(i => d[i] >= 9 and not (m.lugar == 0 and en_pueblo(m, i % m.ancho, i / m.ancho)))
+    let n = if m.lugar == 0 { m.ancho * m.ancho / 190 } else { 9 + piso_de(m.lugar) }
+    let ps = if len(sitios_libres) == 0 { [] } else { unique(range(n) |> map(k => sitios_libres[dado(s, 20 + k, 0, len(sitios_libres) - 1)])) }
+    let comunes = range(len(ps)) |> map(k => {
+        let cx = ps[k] % m.ancho
+        let cy = ps[k] / m.ancho
+        let nv = nivel_en(r, m, cx, cy)
+        criatura(r, s, k + 1, elegir_especie(r, semilla(s, 200 + k), nv, m.lugar == 0), nv, cx, cy, -1)
+    })
+    let maz = mazmorra_de(m.lugar)
+    let hay_jefe = m.lugar > 0 and piso_de(m.lugar) >= pisos_de(r, maz)
+    let nv = nivel_en(r, m, x, y) + 1
+    let todas = if hay_jefe {
+        let f = m.sitios[0]
+        (comunes |> filter(c => c.x != f.x or c.y != f.y)) + [criatura(r, s, 999, elegir_especie(r, semilla(s, 400), nv, false), nv, f.x, f.y, maz)]
+    } else { comunes }
+    let cosas = if len(sitios_libres) == 0 { [] } else {
+        unique(range(if m.lugar == 0 { 10 } else { 4 }) |> map(k => sitios_libres[dado(s, 600 + k, 0, len(sitios_libres) - 1)]))
+    }
+    let suelo = range(len(cosas)) |> map(k => {
+        let cx = cosas[k] % m.ancho
+        let cy = cosas[k] / m.ancho
+        let q = semilla(s, 700 + k)
+        let nivel = nivel_en(r, m, cx, cy)
+        if suerte(q, 0, 40) { Caido(cx, cy, dado(q, 5, 4, 10) + nivel * 3, nada_puesto) } else { Caido(cx, cy, 0, objeto(r, q, nivel, 0)) }
+    })
+    Zona(todas, suelo, range((len(m.celdas) + 63) / 64) |> map(i => 0))
+}
+
+fn radio(m: Mapa) int = if m.lugar == 0 { 12 } else { 8 }
+
+// Actualiza lo que se ve ahora y lo que ya se vio.
+fn iluminar(j: Juego) Juego = {
+    let m = j.m
+    let e = j.e
+    let q = radio(m)
+    let luz: []u8 = range(len(m.celdas)) |> map(i => {
+        let dx = i % m.ancho - e.x
+        let dy = i / m.ancho - e.y
+        if dx * dx + dy * dy > q * q { u8(0) } else if se_ve(m, e.x, e.y, e.x + dx, e.y + dy) { u8(1) } else { u8(0) }
+    })
+    let n = len(luz)
+    let visto = range(len(e.visto)) |> map(w => bor(e.visto[w], range(64) |> fold(0, (a, b) => if w * 64 + b < n and int(luz[w * 64 + b]) == 1 { bor(a, shl(1, b)) } else { a })))
+    j with { luz: luz, e: e with { visto: visto } }
+}
+
+private fn mapa_con(r: Reglas, e: Estado) Mapa = {
+    let m = generar(r, e.semilla, e.lugar)
+    m with { celdas: poner(m.celdas, e.cambios |> filter(c => c.key.0 == e.lugar) |> map(c => (c.key.1, c.value))) }
+}
+
+// Una partida guardada, lista para seguir.
+fn abrir(r: Reglas, e: Estado) Juego = iluminar(Juego(e, mapa_con(r, e), [], -1, []))
+
+fn nueva(r: Reglas, s: int, clase: int) Juego = {
+    let c = r.clases[clase]
+    let m = mundo(r, s)
+    let z = poblar(r, m, semilla(s, 1), m.x, m.y)
+    let pocion = r.objetos |> filter(b => b.tipo == POCION) |> map(b => Objeto(b.nombre, b.tipo, b.poder, at(0, 0, 0, 0), 0, b.precio))
+    let e = Estado(
+        semilla: s, azar: semilla(s, 2), lugar: 0, x: m.x, y: m.y,
+        nombre: nombre(r, semilla(s, 3)), clase: clase, nivel: 1, at: c.at, vida: 1, oro: 30,
+        bolsa: pocion + pocion, equipo: [forjar(r, 0, r.objetos[c.arma], 1, -99), forjar(r, 0, r.objetos[c.armadura], 1, -99), nada_puesto, nada_puesto],
+        criaturas: z.criaturas, suelo: z.suelo, visto: z.visto,
+        registro: ["Llegas a {nombre_pueblo(r, s, 0)}.", "Habla con la gente: hay encargos."],
+    )
+    abrir(r, e with { vida: vida_max(e), energia: energia_max(e) })
+}
+
+// ------------------------------------------------------------------ ayudas para los procesos del juego
+
+fn avisar(j: Juego, t: string) Juego = {
+    let todo = j.e.registro + [t]
+    j with { e: j.e with { registro: if len(todo) > 30 { todo[len(todo) - 30:] } else { todo } } }
+}
+fn pasa(j: Juego, s: Suceso) Juego = j with { sucesos: j.sucesos + [s] }
+fn con_oro(j: Juego, n: int) Juego = j with { e: j.e with { oro: max(j.e.oro + n, 0) } }
+
+// Mete un objeto en la bolsa o, si está llena, lo deja en el suelo.
+fn con_objeto(j: Juego, o: Objeto) Juego = if o.tipo < 0 { j } else if len(j.e.bolsa) < TAM_BOLSA { j with { e: j.e with { bolsa: j.e.bolsa + [o] } } } else {
+    avisar(j with { e: j.e with { suelo: j.e.suelo + [Caido(j.e.x, j.e.y, 0, o)] } }, "La bolsa esta llena.")
+}
+
+fn con_exp(j: Juego, n: int) Juego = subir_nivel(j with { e: j.e with { exp: j.e.exp + n } })
+private fn subir_nivel(j: Juego) Juego = if j.e.exp < exp_para(j.e.nivel) { j } else {
+    let e = j.e with { exp: j.e.exp - exp_para(j.e.nivel), nivel: j.e.nivel + 1, puntos: j.e.puntos + 3 }
+    subir_nivel(pasa(avisar(j with { e: e with { vida: vida_max(e), energia: energia_max(e) } }, "Subes al nivel {e.nivel}! Tienes puntos."), Subio(e.nivel)))
+}
+
+fn curar(j: Juego, n: int) Juego = j with { e: j.e with { vida: min(j.e.vida + n, vida_max(j.e)) } }
+
+// ================================================================== 7. el turno
+
+type Accion {
+    Mover(dx: int, dy: int)
+    Ir(x: int, y: int)         // un paso hacia esa celda (tocar el mapa)
+    Esperar
+    Habil(i: int)              // la habilidad i de la clase
+    Usar(i: int)               // beber, leer o equipar lo que hay en la bolsa
+    Quitar(i: int)             // guardar lo de una ranura
+    Tirar(i: int)
+    Beber                      // la primera poción que haya
+    Gastar(i: int)             // un punto en un atributo
+    Comprar(i: int)
+    Vender(i: int)
+    Descansar                  // pagarle a la curandera
+    Aceptar
+    Cobrar
+    Callar                     // terminar la charla
+}
+
+fn hay_en(cs: []Criatura, x: int, y: int) int = lists.position(cs, c => c.x == x and c.y == y)
+fn persona_en(m: Mapa, x: int, y: int) int = lists.position(m.gente, p => p.x == x and p.y == y)
+fn a_la_vista(j: Juego, c: Criatura) bool = int(j.luz[c.y * j.m.ancho + c.x]) == 1
+
+fn tirar_golpe(s: int, k: int, poder: int, defensa: int) int = max(1, poder * dado(s, k, 85, 115) / 100 - defensa / 2)
+
+// Un turno: lo que hace quien juega y, si costó tiempo, lo que hace el resto.
+fn turno(r: Reglas, j0: Juego, a: Accion) Juego = {
+    let e0 = j0.e
+    let e = e0 with { azar: semilla(e0.azar, e0.turno), turno: e0.turno + 1 }
+    let j = j0 with { e: e, sucesos: [] }
+    if e0.muerto { j0 } else {
+        let (hecho, gasta) = actuar(r, j, a)
+        let fin = if gasta and hecho.e.lugar == e0.lugar { resto(r, hecho with { charla: -1 }) } else { hecho }
+        if not gasta or fin.e.muerto { fin } else { iluminar(fin) }
+    }
+}
+
+private fn actuar(r: Reglas, j: Juego, a: Accion) (Juego, bool) = {
+    let e = j.e
+    match a {
+        Mover(dx, dy) => mover(r, j, signo(dx), if dx != 0 { 0 } else { signo(dy) })
+        Ir(x, y) => {
+            let (dx, dy) = rumbo(j, x, y)
+            if dx == 0 and dy == 0 { (j, false) } else { mover(r, j, dx, dy) }
+        }
+        Esperar => (j, true)
+        Habil(i) => lanzar(r, j, i)
+        Usar(i) => usar(r, j, i)
+        Beber => {
+            let i = lists.position(e.bolsa, o => o.tipo == POCION)
+            if i < 0 { (avisar(j, "No te quedan pociones."), false) } else { usar(r, j, i) }
+        }
+        Quitar(i) => if i < 0 or i >= len(e.equipo) or e.equipo[i].tipo < 0 or len(e.bolsa) >= TAM_BOLSA { (j, false) } else {
+            (ajustar_topes(j with { e: e with { bolsa: e.bolsa + [e.equipo[i]], equipo: e.equipo with [i: nada_puesto] } }), true)
+        }
+        Tirar(i) => if i < 0 or i >= len(e.bolsa) { (j, false) } else {
+            (j with { e: e with { bolsa: sacar(e.bolsa, i), suelo: e.suelo + [Caido(e.x, e.y, 0, e.bolsa[i])] } }, false)
+        }
+        Gastar(i) => if e.puntos <= 0 or i < 0 or i > 3 { (j, false) } else {
+            let suma = at(if i == 0 { 1 } else { 0 }, if i == 1 { 1 } else { 0 }, if i == 2 { 1 } else { 0 }, if i == 3 { 1 } else { 0 })
+            (j with { e: e with { puntos: e.puntos - 1, at: e.at + suma, vida: e.vida + suma.vigor * 4, energia: e.energia + suma.mente * 3 } }, false)
+        }
+        Comprar(i) => (comprar(r, j, i), false)
+        Vender(i) => if not habla_con(j, Mercader) or i < 0 or i >= len(e.bolsa) { (j, false) } else {
+            let v = precio_venta(e.bolsa[i])
+            (pasa(con_oro(j with { e: e with { bolsa: sacar(e.bolsa, i) } }, v), Pago), false)
+        }
+        Descansar => {
+            let costo = precio_cura(e)
+            if not habla_con(j, Curandera) { (j, false) } else if e.oro < costo { (avisar(j, "No te alcanza el oro."), false) } else {
+                (pasa(j with { e: e with { oro: e.oro - costo, vida: vida_max(e), energia: energia_max(e), veneno: 0 } }, Bebio), false)
+            }
+        }
+        Aceptar => (aceptar(r, j), false)
+        Cobrar => (cobrar(r, j), false)
+        Callar => (j with { charla: -1 }, false)
+    }
+}
+
+private fn sacar[T](xs: []T, i: int) []T = xs[:i] + xs[i + 1:]
+private fn ajustar_topes(j: Juego) Juego = j with { e: j.e with { vida: min(j.e.vida, vida_max(j.e)), energia: min(j.e.energia, energia_max(j.e)) } }
+
+private fn mover(r: Reglas, j: Juego, dx: int, dy: int) (Juego, bool) = {
+    let e = j.e
+    let x = e.x + dx
+    let y = e.y + dy
+    let i = y * j.m.ancho + x
+    let c = int(celda(j.m, x, y))
+    let bicho = hay_en(e.criaturas, x, y)
+    let quien = persona_en(j.m, x, y)
+    if bicho >= 0 { (herir(r, j, bicho, ataque(e), 1), true) }
+        else if quien >= 0 { (pasa(j with { charla: quien }, Hablo(j.m.gente[quien].nombre)), false) }
+        else if c == COFRE { (abrir_cofre(r, j, i), true) }
+        else if c == FUENTE {
+            let k = cambiar(j, i, SECA)
+            (pasa(avisar(k with { e: k.e with { vida: vida_max(e), energia: energia_max(e), veneno: 0 } }, "El agua te devuelve las fuerzas."), Bebio), true)
+        }
+        else if not se_pisa(u8(c)) { (j, false) }
+        else {
+            let k = recoger(j with { e: e with { x: x, y: y } })
+            if lleva(u8(c)) { (viajar(r, k, c), true) } else { (k, true) }
+        }
+}
+
+private fn cambiar(j: Juego, i: int, c: int) Juego =
+    j with { m: j.m with { celdas: j.m.celdas with [i: u8(c)] }, e: j.e with { cambios: j.e.cambios with [(j.e.lugar, i): c] } }
+
+private fn abrir_cofre(r: Reglas, j: Juego, i: int) Juego = {
+    let s = semilla(j.e.semilla, j.e.lugar * 10_000 + i)
+    let nv = nivel_en(r, j.m, j.e.x, j.e.y)
+    let oro = dado(s, 0, 8, 18) + nv * 5
+    let o = objeto(r, s, nv + 1, 25)
+    pasa(con_objeto(con_oro(avisar(cambiar(j, i, VACIO), "Cofre: {oro} de oro y {o.nombre}."), oro), o), Abrio)
+}
+
+private fn recoger(j: Juego) Juego = {
+    let e = j.e
+    let aqui = e.suelo |> filter(c => c.x == e.x and c.y == e.y)
+    if len(aqui) == 0 { j } else {
+        let lugar = TAM_BOLSA - len(e.bolsa)
+        let oro = aqui |> map(c => c.oro) |> sum
+        let cosas = aqui |> filter(c => c.cosa.tipo >= 0)
+        let caben = lists.take(cosas, lugar)
+        let quedan = lists.skip(cosas, lugar)
+        let k = j with { e: e with { oro: e.oro + oro, bolsa: e.bolsa + (caben |> map(c => c.cosa)), suelo: (e.suelo |> filter(c => c.x != e.x or c.y != e.y)) + quedan } }
+        let k1 = if oro > 0 { pasa(avisar(k, "Recoges {oro} de oro."), Recogio("oro")) } else { k }
+        let k2 = fold(caben, k1, (a, c) => pasa(avisar(a, "Recoges {c.cosa.nombre}."), Recogio(c.cosa.nombre)))
+        if len(quedan) > 0 { avisar(k2, "La bolsa esta llena.") } else { k2 }
+    }
+}
+
+// Guarda el lugar donde estaba y entra en otro. desde_abajo: aparece en la escalera que baja.
+fn ir_a(r: Reglas, j: Juego, lugar: int, desde_abajo: bool) Juego = {
+    let e = j.e
+    let zonas = e.zonas with [e.lugar: Zona(e.criaturas, e.suelo, e.visto)]
+    let m = mapa_con(r, e with { lugar: lugar })
+    let maz = mazmorra_de(e.lugar)
+    let donde = if lugar == 0 {
+        // Al salir de una mazmorra, su entrada; con un pergamino, el primer pueblo.
+        let boca = m.sitios |> filter(p => desde_abajo and not p.pueblo and p.indice == maz)
+        if len(boca) > 0 { (boca[0].x, boca[0].y) } else { (m.x, m.y) }
+    } else if desde_abajo { (m.sitios[0].x, m.sitios[0].y) } else { (m.x, m.y) }
+    let z = match zonas[lugar] {
+        ok(v) => v
+        error(_) => poblar(r, m, semilla(e.semilla, 3000 + lugar), donde.0, donde.1)
+    }
+    // Nadie espera pegado a la puerta.
+    let lejos = z.criaturas |> filter(c => abs(c.x - donde.0) + abs(c.y - donde.1) > 1)
+    let nuevo = e with { lugar: lugar, x: donde.0, y: donde.1, zonas: remove(zonas, lugar), criaturas: lejos, suelo: z.suelo, visto: z.visto }
+    let k = pasa(avisar(j with { e: nuevo, m: m, charla: -1 }, "{m.nombre}."), Llego(lugar))
+    iluminar(k with { e: k.e with { misiones: k.e.misiones |> map(q => anotar_bajada(q, lugar)) } })
+}
+
+private fn viajar(r: Reglas, j: Juego, c: int) Juego = {
+    let e = j.e
+    if c == ENTRADA {
+        let p = j.m.sitios |> filter(q => q.x == e.x and q.y == e.y)
+        if len(p) == 0 { j } else { ir_a(r, j, lugar_de(p[0].indice, 1), false) }
+    } else if c == BAJADA { ir_a(r, j, e.lugar + 1, false) } else if piso_de(e.lugar) <= 1 { ir_a(r, j, 0, true) } else { ir_a(r, j, e.lugar - 1, true) }
+}
+
+private fn usar(r: Reglas, j: Juego, i: int) (Juego, bool) = {
+    let e = j.e
+    if i < 0 or i >= len(e.bolsa) { (j, false) } else {
+        let o = e.bolsa[i]
+        let k = j with { e: e with { bolsa: sacar(e.bolsa, i) } }
+        if o.tipo == POCION { (pasa(curar(k with { e: k.e with { veneno: 0 } }, vida_max(e) * o.poder / 100), Bebio), true) }
+            else if o.tipo == ELIXIR { (pasa(k with { e: k.e with { energia: min(e.energia + energia_max(e) * o.poder / 100, energia_max(e)) } }, Bebio), true) }
+            else if o.tipo == PERGAMINO {
+                if e.lugar == 0 { (iluminar(k with { e: k.e with { x: j.m.x, y: j.m.y } }), false) } else { (ir_a(r, k, 0, false), true) }
+            }
+            else if o.tipo >= 0 {
+                let antes = e.equipo[o.tipo]
+                let suelta: []Objeto = if antes.tipo >= 0 { [antes] } else { [] }
+                (ajustar_topes(avisar(k with { e: k.e with { bolsa: k.e.bolsa + suelta, equipo: e.equipo with [o.tipo: o] } }, "Te equipas {o.nombre}.")), true)
+            }
+            else { (k, false) }
+    }
+}
+
+// Un golpe de quien juega a la criatura i. k distingue los tiros de un mismo turno.
+private fn herir(r: Reglas, j: Juego, i: int, poder: int, k: int) Juego = {
+    let e = j.e
+    let c = e.criaturas[i]
+    let s = semilla(e.azar, 500 + k)
+    let crit = suerte(s, 1, critico(e))
+    let d = tirar_golpe(s, 2, if crit { poder * 2 } else { poder }, defensa_de(r, c))
+    let n = nombre_criatura(r, c)
+    let g = pasa(j, Golpeo(c.id, n, d, crit, c.x, c.y))
+    if c.vida > d { g with { e: e with { criaturas: e.criaturas with [i: c with { vida: c.vida - d, despierta: true }] } } } else { matar(r, g, i, s) }
+}
+
+private fn matar(r: Reglas, j: Juego, i: int, s: int) Juego = {
+    let e = j.e
+    let c = e.criaturas[i]
+    let n = nombre_criatura(r, c)
+    let ex = exp_de(r, c)
+    let botin: []Caido = if c.jefe >= 0 {
+        [Caido(c.x, c.y, 40 + c.nivel * 15, objeto_equipable(r, s, c.nivel + 2, 45, 0))]
+    } else if suerte(s, 10, 30) { [Caido(c.x, c.y, dado(s, 11, 2, 6) + c.nivel * 2, nada_puesto)] }
+        else if suerte(s, 12, 22) { [Caido(c.x, c.y, 0, objeto(r, s, c.nivel, 0))] } else { [] }
+    let k = j with { e: e with { criaturas: sacar(e.criaturas, i), suelo: e.suelo + botin, bajas: e.bajas + 1, misiones: e.misiones |> map(q => anotar_baja(q, c)) } }
+    let k1 = con_exp(pasa(avisar(k, "{n} cae. +{ex} exp."), Mato(c.id, n, c.jefe >= 0, c.x, c.y)), ex)
+    if c.jefe >= 0 and c.jefe == r.mazmorras - 1 and not e.ganado {
+        pasa(avisar(k1 with { e: k1.e with { ganado: true } }, "{n} ha caido: las tierras son libres!"), Gano)
+    } else { k1 }
+}
+
+// Un objeto que se pueda equipar: los jefes no sueltan pociones.
+private fn objeto_equipable(r: Reglas, s: int, nivel: int, mejora: int, k: int) Objeto = {
+    let o = objeto(r, semilla(s, 60 + k), nivel, mejora)
+    if o.tipo <= ANILLO or k > 30 { o } else { objeto_equipable(r, s, nivel, mejora, k + 1) }
+}
+
+private fn lanzar(r: Reglas, j: Juego, i: int) (Juego, bool) = {
+    let e = j.e
+    let suyas = r.clases[e.clase].habilidades
+    if i < 0 or i >= len(suyas) { (j, false) } else {
+        let h = r.habilidades[suyas[i]]
+        let blancos = sort_by(range(len(e.criaturas)) |> filter(k => {
+            let c = e.criaturas[k]
+            let d = abs(c.x - e.x) + abs(c.y - e.y)
+            let cerca = if h.efecto == Nova { max(abs(c.x - e.x), abs(c.y - e.y)) <= h.alcance } else { d <= h.alcance }
+            cerca and a_la_vista(j, c)
+        }), k => abs(e.criaturas[k].x - e.x) + abs(e.criaturas[k].y - e.y))
+        let pago = pasa(j with { e: e with { energia: e.energia - h.costo } }, Lanzo(suyas[i]))
+        // Cada clase usa lo mejor que tiene: fuerza, mente o agilidad.
+        let base = if h.efecto == Golpe { max(ataque(e), punteria(e)) } else { max(max(magia(e), punteria(e)), ataque(e) * 9 / 10) }
+        let poder = base * h.poder / 100
+        if e.energia < h.costo { (avisar(j, "Te falta energia."), false) }
+            else if h.efecto == Cura { if e.vida >= vida_max(e) { (avisar(j, "Ya estas en plena forma."), false) } else { (curar(pago, vida_max(e) * h.poder / 100 + magia(e)), true) } }
+            else if len(blancos) == 0 { (avisar(j, "No hay a quien."), false) }
+            else if h.efecto == Nova {
+                // Por id: al caer una, las posiciones de las demás cambian.
+                let ids = blancos |> map(k => e.criaturas[k].id)
+                (fold(range(len(ids)), pago, (a, k) => herir(r, a, lists.position(a.e.criaturas, c => c.id == ids[k]), poder, k + 2)), true)
+            } else {
+                (herir(r, pago, blancos[0], poder, 2), true)
+            }
+    }
+}
+
+// ------------------------------------------------------------------ lo que hace el resto
+
+// Lo que se va juntando mientras cada criatura hace lo suyo.
+private type Ronda { cs: []Criatura, golpe: int, veneno: int, quien: string, pasos: []Suceso }
+
+private fn resto(r: Reglas, j: Juego) Juego = {
+    let e = j.e
+    let m = j.m
+    let d = distancias(m, e.y * m.ancho + e.x)
+    let ini = Ronda(e.criaturas, 0, 0, "", [])
+    let f = fold(range(len(e.criaturas)), ini, (a, i) => mueve(r, j, d, a, i))
+    let k = j with { e: e with { criaturas: f.cs, veneno: max(e.veneno, f.veneno) }, sucesos: j.sucesos + f.pasos }
+    let veneno = if e.veneno > 0 { 1 + e.nivel / 4 } else { 0 }
+    let total = f.golpe + veneno
+    let repone = e.turno % max(3, 9 - puestos(e).mente / 3) == 0
+    let sana = e.turno % max(3, 10 - puestos(e).vigor / 3) == 0 and veneno == 0
+    let vida = min(e.vida - total + (if sana { 1 } else { 0 }), max(vida_max(e), e.vida))
+    let k1 = k with { e: k.e with {
+        vida: vida, veneno: max(k.e.veneno - 1, 0),
+        energia: min(e.energia + (if repone { 1 } else { 0 }), energia_max(e)),
+    } }
+    let k2 = if total > 0 { pasa(k1, Herido(total)) } else { k1 }
+    if vida <= 0 { morir(r, k2, if f.quien == "" { "El veneno" } else { f.quien }) } else { rebrotar(r, k2, d) }
+}
+
+private fn mueve(r: Reglas, j: Juego, d: []int, a: Ronda, i: int) Ronda = {
+    let c = a.cs[i]
+    let e = j.e
+    let w = j.m.ancho
+    let esp = r.especies[c.especie]
+    let lejos = abs(c.x - e.x) + abs(c.y - e.y)
+    let ve = a_la_vista(j, c)
+    let toca = dado(e.azar, 1000 + c.id, 0, 99) < esp.velocidad
+    let despierta = if c.despierta { lejos < 22 } else { ve and lejos <= 7 and suerte(e.azar, 2000 + c.id, 60) }
+    if not despierta or not toca { if despierta == c.despierta { a } else { a with { cs: a.cs with [i: c with { despierta: despierta }] } } }
+        else if lejos == 1 or (lejos <= esp.alcance and ve) {
+            let g = tirar_golpe(e.azar, 3000 + c.id, ataque_de(r, c), defensa(e))
+            let esquiva = suerte(e.azar, 4000 + c.id, min(puestos(e).agilidad, 35))
+            let paso = Ataco(c.id, nombre_criatura(r, c), if esquiva { 0 } else { g }, c.x, c.y)
+            let b = a with { pasos: a.pasos + [paso] }
+            if esquiva { b } else { b with { golpe: a.golpe + g, veneno: max(a.veneno, esp.veneno), quien: nombre_criatura(r, c) } }
+        } else {
+            let o = c.y * w + c.x
+            let mejores = [o - w, o + w, o - 1, o + 1] |> filter(p => d[p] >= 0 and (d[p] < d[o] or d[o] < 0) and not ocupada(a.cs, j.m, p % w, p / w))
+            if len(mejores) == 0 { a with { cs: a.cs with [i: c with { despierta: true }] } } else {
+                let p = min_by(mejores, q => d[q] * 4 + dado(e.azar, 6000 + c.id + q, 0, 3))
+                a with { cs: a.cs with [i: c with { x: p % w, y: p / w, despierta: true }] }
+            }
+        }
+}
+private fn ocupada(cs: []Criatura, m: Mapa, x: int, y: int) bool = hay_en(cs, x, y) >= 0 or persona_en(m, x, y) >= 0
+
+// De vez en cuando llega una criatura nueva, siempre fuera de la vista.
+private fn rebrotar(r: Reglas, j: Juego, d: []int) Juego = {
+    let e = j.e
+    let m = j.m
+    let tope = if e.lugar == 0 { m.ancho * m.ancho / 190 } else { 6 }
+    let p = dado(e.azar, 71, 0, len(d) - 1)
+    let x = p % m.ancho
+    let y = p / m.ancho
+    if e.turno % 12 != 0 or len(e.criaturas) >= tope or d[p] < 14 or int(j.luz[p]) == 1 or (e.lugar == 0 and en_pueblo(m, x, y)) or hay_en(e.criaturas, x, y) >= 0 { j } else {
+        let nv = nivel_en(r, m, x, y)
+        j with { e: e with { criaturas: e.criaturas + [criatura(r, e.azar, 1000 + e.turno, elegir_especie(r, e.azar, nv, e.lugar == 0), nv, x, y, -1)] } }
+    }
+}
+
+private fn morir(r: Reglas, j: Juego, quien: string) Juego =
+    pasa(avisar(j with { e: j.e with { vida: 0, muerto: true } }, "{quien} acaba contigo."), Murio)
+
+// Después de caer: despierta en el primer pueblo con un tercio menos de oro.
+fn revivir(r: Reglas, j: Juego) Juego = {
+    let e = j.e with { muerto: false, oro: j.e.oro * 2 / 3, veneno: 0 }
+    let k = j with { e: e with { vida: vida_max(e), energia: energia_max(e) } }
+    let aca = if e.lugar != 0 { ir_a(r, k, 0, false) } else { iluminar(k with { e: k.e with { x: j.m.x, y: j.m.y } }) }
+    avisar(aca, "Despiertas en el pueblo, con menos oro.")
+}
+
+// ------------------------------------------------------------------ gente: tienda, cura y encargos
+
+fn precio_venta(o: Objeto) int = max(o.precio * 2 / 5, 1)
+fn precio_cura(e: Estado) int = 5 + e.nivel * 3
+fn pueblo_de(j: Juego) int = if j.charla >= 0 { j.m.gente[j.charla].pueblo } else { 0 }
+// ¿Se está hablando con alguien de ese oficio?
+fn habla_con(j: Juego, rol: Rol) bool = j.charla >= 0 and j.m.gente[j.charla].rol == rol
+
+// Lo que vende el mercader de un pueblo: cambia cada dos niveles de quien compra.
+fn tienda(r: Reglas, e: Estado, pueblo: int) []Objeto = {
+    let s = semilla(e.semilla, 8000 + pueblo * 100 + e.nivel / 2)
+    let fijas = r.objetos |> filter(b => b.tipo > ANILLO) |> map(b => forjar(r, 0, b, 1, 0))
+    let nivel = e.nivel + pueblo + 1
+    fijas + (range(9) |> map(k => objeto_equipable(r, semilla(s, k), nivel, 10, 0)))
+}
+
+private fn comprar(r: Reglas, j: Juego, i: int) Juego = {
+    let cosas = tienda(r, j.e, pueblo_de(j))
+    if not habla_con(j, Mercader) or i < 0 or i >= len(cosas) { j } else if j.e.oro < cosas[i].precio { avisar(j, "No te alcanza el oro.") }
+        else if len(j.e.bolsa) >= TAM_BOLSA { avisar(j, "La bolsa esta llena.") }
+        else { pasa(con_objeto(con_oro(j, -cosas[i].precio), cosas[i]), Pago) }
+}
+
+// El encargo que ofrece ahora el alcalde de un pueblo (sin aceptar todavía).
+fn oferta(r: Reglas, e: Estado, pueblo: int) Mision = {
+    let hechos = e.misiones |> filter(q => q.pueblo == pueblo) |> count
+    let s = semilla(e.semilla, 9000 + pueblo * 100 + hechos)
+    let maz = min(e.nivel / 4 + dado(s, 1, 0, 1), r.mazmorras - 1)
+    let pago = 25 + e.nivel * 12
+    let ex = 15 + e.nivel * 14
+    // Un jefe que ya cayó no se vuelve a pedir.
+    let vencido = e.misiones |> filter(q => q.que == Vencer(maz)) |> count > 0 or jefe_caido(r, e, maz)
+    if r.mazmorras > 0 and hechos % 3 == 2 and not vencido { Mision(Vencer(maz), pueblo, 0, 1, pago * 3, ex * 3, false) }
+        else if r.mazmorras > 0 and hechos % 3 == 1 { Mision(Bajar(maz, dado(s, 2, 1, pisos_de(r, maz))), pueblo, 0, 1, pago * 3 / 2, ex * 3 / 2, false) }
+        else {
+            let n = dado(s, 3, 3, 6)
+            Mision(Matar(elegir_especie(r, s, e.nivel + 1, true)), pueblo, 0, n, pago, ex, false)
+        }
+}
+fn jefe_caido(r: Reglas, e: Estado, maz: int) bool = {
+    let l = lugar_de(maz, pisos_de(r, maz))
+    if e.lugar == l { not (e.criaturas |> filter(c => c.jefe == maz) |> count > 0) } else {
+        match e.zonas[l] { ok(z) => not (z.criaturas |> filter(c => c.jefe == maz) |> count > 0), error(_) => false }
+    }
+}
+
+fn titulo_encargo(r: Reglas, e: Estado, q: Mision) string = match q.que {
+    Matar(k) => "Cazar {q.meta}: {r.especies[k].nombre}"
+    Bajar(m, p) => "{nombre_mazmorra(r, e.semilla, m)}: llegar al piso {p}"
+    Vencer(m) => "Vencer a {nombre_jefe(r, m)} en {nombre_mazmorra(r, e.semilla, m)}"
+}
+
+fn activa(e: Estado, pueblo: int) int = lists.position(e.misiones, q => q.pueblo == pueblo and not q.cobrada)
+private fn anotar_baja(q: Mision, c: Criatura) Mision = {
+    let vale = match q.que { Matar(k) => k == c.especie and c.jefe < 0, Vencer(m) => m == c.jefe, Bajar(_, _) => false }
+    if vale and not q.cobrada { q with { van: min(q.van + 1, q.meta) } } else { q }
+}
+private fn anotar_bajada(q: Mision, lugar: int) Mision = {
+    let vale = match q.que { Bajar(m, p) => lugar >= lugar_de(m, p) and mazmorra_de(lugar) == m, else => false }
+    if vale { q with { van: q.meta } } else { q }
+}
+private fn aceptar(r: Reglas, j: Juego) Juego = {
+    let p = pueblo_de(j)
+    if not habla_con(j, Alcalde) or activa(j.e, p) >= 0 { j } else {
+        let q = oferta(r, j.e, p)
+        avisar(j with { e: j.e with { misiones: j.e.misiones + [q] } }, "Encargo: {titulo_encargo(r, j.e, q)}.")
+    }
+}
+private fn cobrar(r: Reglas, j: Juego) Juego = {
+    let i = activa(j.e, pueblo_de(j))
+    if not habla_con(j, Alcalde) or i < 0 { j } else {
+        let q = j.e.misiones[i]
+        if q.van < q.meta { j } else {
+            let k = con_oro(j with { e: j.e with { misiones: j.e.misiones with [i: q with { cobrada: true }] } }, q.oro)
+            con_exp(pasa(avisar(k, "Te pagan {q.oro} de oro."), Cumplio(titulo_encargo(r, j.e, q))), q.exp)
+        }
+    }
+}
+
+// ------------------------------------------------------------------ caminar hasta un punto
+
+// El primer paso hacia (x, y), o (0, 0) si no se llega. Sirve también para una celda
+// que no se pisa (un cofre, una persona): se va hasta tocarla.
+fn rumbo(j: Juego, x: int, y: int) (int, int) = {
+    let e = j.e
+    let w = j.m.ancho
+    if x < 1 or y < 1 or x >= w - 1 or y >= j.m.alto - 1 or (x == e.x and y == e.y) { (0, 0) }
+        else if abs(x - e.x) + abs(y - e.y) == 1 { (x - e.x, y - e.y) }
+        else {
+            let gente = j.m.gente |> map(p => (p.y * w + p.x, ROCA))
+            let d = distancias(j.m with { celdas: poner(j.m.celdas, gente) }, y * w + x)
+            let o = e.y * w + e.x
+            let pasos = [(0, -1), (0, 1), (-1, 0), (1, 0)] |> filter(p => {
+                let q = o + p.1 * w + p.0
+                q >= 0 and q < len(d) and d[q] >= 0
+            })
+            if len(pasos) == 0 { (0, 0) } else { min_by(pasos, p => d[o + p.1 * w + p.0]) }
+        }
+}
+
+// ================================================================== 8. controles
+
+// Teclado, mandos y dedos dan lo mismo: un Gesto. No hace falta dibujar botones para
+// jugar en un teléfono (deslizar mueve, tocar señala), y el juego que los tenga puede
+// escribir sus Pedidos y no usar esto.
+//
+// Quien lo usa guarda el Control entre cuadros. Mantener una tecla o el dedo corrido
+// repite el paso cada cierto tiempo.
+type Gesto {
+    Nada
+    Paso(dx: int, dy: int)
+    Toque(x: float, y: float)      // en píxeles del cuadro: el juego sabe qué celda es
+    Boton(nombre: string)          // "1", "2", "3", "beber", "esperar", "bolsa", "menu"
+}
+type Control { dedo: int, x0: float, y0: float, x: float, y: float, arrastra: bool, antes: []string, espera: float, tactil: bool }
+
+const control: Control = Control(-1, 0.0, 0.0, 0.0, 0.0, false, [], 0.0, false)
+const primera_espera: float = 0.22
+const repeticion: float = 0.12
+
+// Los botones de un mando, como teclas.
+fn teclas_de(ps: []Pad) []string = fold(ps, [], (acc, p) => {
+    let eje: []string = if p.left_x > 0.5 { ["right"] } else if p.left_x < -0.5 { ["left"] } else if p.left_y > 0.5 { ["up"] } else if p.left_y < -0.5 { ["down"] } else { [] }
+    acc + eje + (p.buttons |> map(b => boton_mando(b)))
+})
+private fn boton_mando(b: string) string = match b {
+    "a" => "space", "x" => "1", "y" => "2", "b" => "3", "left_shoulder" => "q", "right_shoulder" => "i", "start" => "esc", else => b
+}
+
+private fn direccion(ts: []string) (int, int) = if tiene(ts, "up", "w") { (0, -1) } else if tiene(ts, "down", "s") { (0, 1) }
+    else if tiene(ts, "left", "a") { (-1, 0) } else if tiene(ts, "right", "d") { (1, 0) } else { (0, 0) }
+private fn tiene(ts: []string, a: string, b: string) bool = ts |> filter(t => t == a or t == b) |> count > 0
+private fn accion_tecla(t: string) string = match t {
+    "1" => "1", "2" => "2", "3" => "3", "q" => "beber", "space" => "esperar", "i" => "bolsa", "esc" => "menu", else => ""
+}
+
+// teclas: Keys + teclas_de(Pads). raton: los clics cuentan como toques, salvo donde hay
+// dedos (ahí el primero también mueve Mouse). umbral: cuánto hay que correr el dedo, en
+// píxeles, para que sea un paso (un 5 % del lado corto anda bien).
+fn leer(c: Control, dt: float, teclas: []string, dedos: []Touch, raton: MouseState, umbral: float) (Gesto, Control) = {
+    let tactil = c.tactil or len(dedos) > 0
+    let clic: []Touch = if raton.left and not tactil { [Touch(0, raton.x, raton.y)] } else { [] }
+    let puntas = if tactil { dedos } else { clic }
+    let suyo = puntas |> filter(t => t.id == c.dedo)
+    let empieza = c.dedo < 0 and len(puntas) > 0
+    let base = c with { tactil: tactil, antes: teclas, espera: max(c.espera - dt, 0.0) }
+    let k = if empieza { base with { dedo: puntas[0].id, x0: puntas[0].x, y0: puntas[0].y, x: puntas[0].x, y: puntas[0].y, arrastra: false } }
+        else if len(suyo) > 0 { base with { x: suyo[0].x, y: suyo[0].y } }
+        else { base with { dedo: -1 } }
+    let suelta = c.dedo >= 0 and len(suyo) == 0
+    let vx = k.x - k.x0
+    let vy = k.y - k.y0
+    let corre = tactil and k.dedo >= 0 and max(abs(vx), abs(vy)) > umbral
+    let (tx, ty) = direccion(teclas)
+    let (dx, dy) = if tx != 0 or ty != 0 { (tx, ty) } else if not corre { (0, 0) }
+        else if abs(vx) > abs(vy) { (if vx > 0.0 { 1 } else { -1 }, 0) } else { (0, if vy > 0.0 { 1 } else { -1 }) }
+    let (ax, ay) = direccion(c.antes)
+    let nuevas = teclas |> filter(t => accion_tecla(t) != "" and not lists.has(c.antes, t))
+    let primero = (corre and not k.arrastra) or ((tx != 0 or ty != 0) and (tx != ax or ty != ay))
+    let k2 = if corre { k with { arrastra: true } } else { k }
+    if len(nuevas) > 0 { (Boton(accion_tecla(nuevas[0])), k2) }
+        else if dx != 0 or dy != 0 {
+            if primero { (Paso(dx, dy), k2 with { espera: primera_espera }) }
+                else if k2.espera <= 0.0 { (Paso(dx, dy), k2 with { espera: repeticion }) }
+                else { (Nada, k2) }
+        }
+        else if suelta and not c.arrastra { (Toque(c.x, c.y), k2) }
+        else { (Nada, k2) }
+}
+
+// Lo que un gesto pide mientras se explora. celda_x, celda_y: la celda del mapa que hay
+// bajo el toque. "bolsa" y "menu" son de la interfaz: no piden nada.
+fn pedido(g: Gesto, celda_x: int, celda_y: int) []Orden = match g {
+    Paso(dx, dy) => [Hacer(Mover(dx, dy))]
+    Toque(_, _) => [Hacer(Ir(celda_x, celda_y))]
+    Boton(b) => match b {
+        "1" => [Hacer(Habil(0))], "2" => [Hacer(Habil(1))], "3" => [Hacer(Habil(2))]
+        "beber" => [Hacer(Beber)], "esperar" => [Hacer(Esperar)], else => []
+    }
+    Nada => []
+}
+
+// ================================================================== 9. datos y procesos
+
+type Orden {
+    Nueva(semilla: int, clase: int)
+    Hacer(a: Accion)
+    Revivir
+    Seguir(e: Estado)              // una partida guardada
+}
+
+const sin_mapa: Mapa = Mapa(0, 0, 0, [], "", [], [], 0, 0)
+fn sin_partida() Juego = Juego(Estado(semilla: 0), sin_mapa, [], -1, [])
+fn hay_partida(j: Juego) bool = j.m.ancho > 0
+
+fn obedecer(r: Reglas, j: Juego, o: Orden) Juego = match o {
+    Nueva(s, c) => nueva(r, s, c)
+    Seguir(e) => abrir(r, e)
+    Hacer(a) => if hay_partida(j) { turno(r, j, a) } else { j }
+    Revivir => if hay_partida(j) and j.e.muerto and not r.muerte_definitiva { revivir(r, j with { sucesos: [] }) } else { j }
+}
+
+arena Motor {
+    data Config: Reglas = reglas_base()
+    data Pedidos: []Orden = []         // lo escribe el juego
+    data Partida: Juego = sin_partida()
+    data Sucesos: []Suceso = []        // lo que pasó con los últimos pedidos
+}
+
+process jugar
+    on     each(Pedidos)
+    read   Pedidos, Config
+    update Partida
+    write  Sucesos
+= if len(Pedidos) > 0 {
+    let (j, ss) = fold(Pedidos, (Partida, sin_sucesos), (a, o) => {
+        let k = obedecer(Config, a.0, o)
+        (k, a.1 + k.sucesos)
+    })
+    Partida = j with { sucesos: [] }
+    if len(ss) > 0 { Sucesos = ss }
+}
+private const sin_sucesos: []Suceso = []
+
+// Guardar y cargar. Copia es lo único de esta arena: guardar es escribirla en un archivo
+// con unload, y cargar, leerla de ahí (ver demo.duna).
+arena Guardado { data Copia: Estado = Estado(semilla: 0) }
+
+// Dónde va la partida: junto al programa. En Android, el ejecutor vacía la carpeta del
+// programa cada vez que abre un .zip, así que va en la de arriba, que se conserva.
+fn ruta_partida(carpeta: string, archivo: string) string = {
+    let i = find(carpeta, "/files/programa")
+    if i >= 0 { carpeta[:i + 7] + archivo } else if carpeta == "" or ends_with(carpeta, "/") { carpeta + archivo } else { carpeta + "/" + archivo }
+}

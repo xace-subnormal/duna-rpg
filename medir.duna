@@ -1,0 +1,55 @@
+// Mide el equilibrio de unas Reglas con el jugador automático (bot.duna).
+//
+//   dunac run medir.duna -- 6 6000      6 semillas por clase, hasta 6000 turnos cada una
+//   dunac run medir.duna -- 6 6000 1    lo mismo, solo con la clase 1
+
+use "rpg.duna"
+use "bot.duna"
+
+const reglas: rpg.Reglas = rpg.reglas_base()
+const tanda: int = 250     // entre tanda y tanda se libera la memoria temporal
+
+arena Medida {
+    data Marchas: []bot.Marcha = []
+    data Faltan: int = 0
+}
+
+private fn numero(a: []string, i: int, otro: int) int = if i < len(a) { int(a[i]) else otro } else { otro }
+
+process empezar
+    on    start
+    read  Args
+    write Marchas, Faltan
+= {
+    let n = numero(Args, 0, 6)
+    let clases = if len(Args) > 2 { [numero(Args, 2, 0)] } else { range(len(reglas.clases)) |> map(i => i) }
+    Marchas = range(n * len(clases)) |> map(i => bot.empezar(reglas, i % n + 1, clases[i / n]))
+    Faltan = numero(Args, 1, 6000)
+    start avanzar
+}
+
+process avanzar
+    on     next
+    update Marchas, Faltan
+= {
+    Marchas = Marchas |> map(m => bot.jugar(reglas, m, min(tanda, Faltan)))
+    Faltan = Faltan - min(tanda, Faltan)
+}
+
+process informar
+    on   when(Faltan == 0 and len(Marchas) > 0)
+    read Marchas, Faltan
+= {
+    let fs = Marchas |> map(m => {
+        let e = m.j.e
+        "{reglas.clases[e.clase].nombre} semilla {e.semilla}: nivel {e.nivel}, bajas {e.bajas}, muertes {m.muertes}, turnos {m.pasos}, ganó en {m.gano}, lugar {e.lugar}, oro {e.oro}"
+    })
+    print(join(fs, "\n"))
+    exit()
+}
+
+init {
+    load Medida
+    start empezar
+    start informar
+}

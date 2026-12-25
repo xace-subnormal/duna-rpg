@@ -1,0 +1,143 @@
+// Una partida en la consola, sin dibujar nada: cada línea es un pedido y se escribe lo
+// que pasó. Muestra cómo se conecta un juego con el módulo; con ventana es igual, pero
+// los Pedidos salen de rpg.leer (teclado, mando o dedos).
+//
+//   dunac run demo.duna            sigue la partida guardada, o empieza una
+//   dunac run demo.duna -- 1234 2  empieza una con esa semilla y clase
+//
+// w a s d: caminar   ir X Y: un paso hacia ahí   . : esperar   1 2 3: habilidades
+// q: beber   bolsa   usar N   comprar N   vender N   curar   encargo   cobrar
+// subir N: gastar un punto   guardar   salir
+
+use "rpg.duna"
+
+// El contenido propio: lo que no se nombra queda como en reglas_base.
+fn mis_reglas() rpg.Reglas = {
+    let b = rpg.reglas_base()
+    b with {
+        especies: b.especies + [rpg.Especie("Cangrejo", 12, 6, 4, 7, 1, 1, 1, 70, 0)],
+        dichos: b.dichos + ["Dicen que los cangrejos guardan oro."],
+    }
+}
+
+fn orden(t: string) []rpg.Orden = {
+    let p = split(trim(t), " ")
+    let n = if len(p) > 1 { int(p[1]) else -1 } else { -1 }
+    let m = if len(p) > 2 { int(p[2]) else -1 } else { -1 }
+    match p[0] {
+        "w" => [rpg.Hacer(rpg.Mover(0, -1))]
+        "s" => [rpg.Hacer(rpg.Mover(0, 1))]
+        "a" => [rpg.Hacer(rpg.Mover(-1, 0))]
+        "d" => [rpg.Hacer(rpg.Mover(1, 0))]
+        "ir" => [rpg.Hacer(rpg.Ir(n, m))]
+        "." => [rpg.Hacer(rpg.Esperar)]
+        "1" => [rpg.Hacer(rpg.Habil(0))]
+        "2" => [rpg.Hacer(rpg.Habil(1))]
+        "3" => [rpg.Hacer(rpg.Habil(2))]
+        "q" => [rpg.Hacer(rpg.Beber)]
+        "usar" => [rpg.Hacer(rpg.Usar(n))]
+        "comprar" => [rpg.Hacer(rpg.Comprar(n))]
+        "vender" => [rpg.Hacer(rpg.Vender(n))]
+        "curar" => [rpg.Hacer(rpg.Descansar)]
+        "encargo" => [rpg.Hacer(rpg.Aceptar)]
+        "cobrar" => [rpg.Hacer(rpg.Cobrar)]
+        "subir" => [rpg.Hacer(rpg.Gastar(n))]
+        "revivir" => [rpg.Revivir]
+        else => []
+    }
+}
+
+arena Consola {
+    data Guardar: int = 0
+    data Salir: bool = false
+}
+
+process escuchar
+    on     each(Line)
+    read   Line
+    write  rpg.Pedidos, Salir
+    update Guardar
+= {
+    let o = orden(Line)
+    if len(o) > 0 { rpg.Pedidos = o }
+    if trim(Line) == "guardar" { Guardar = Guardar + 1 }
+    if trim(Line) == "salir" { Salir = true }
+}
+
+// Una regla propia: cada cangrejo suelta 5 de oro. Cambia Partida según Sucesos, que
+// salen de Partida, y por eso es unsafe: cierra un ciclo a propósito (y no se repite,
+// porque no publica Sucesos).
+unsafe process cangrejos
+    on     each(rpg.Sucesos)
+    read   rpg.Sucesos
+    update rpg.Partida
+= {
+    let n = rpg.Sucesos |> filter(s => match s { rpg.Mato(_, c, _, _, _) => c == "Cangrejo", else => false }) |> count
+    if n > 0 { rpg.Partida = rpg.con_oro(rpg.avisar(rpg.Partida, "El cangrejo escondia oro."), n * 5) }
+}
+
+process contar
+    on   changed(rpg.Partida)
+    read rpg.Partida, rpg.Config
+= if rpg.hay_partida(rpg.Partida) {
+    let j = rpg.Partida
+    let e = j.e
+    let aviso = if len(e.registro) > 0 { e.registro[len(e.registro) - 1] } else { "" }
+    print("[{e.turno}] {j.m.nombre} ({e.x}, {e.y})  vida {e.vida}/{rpg.vida_max(e)}  energia {e.energia}/{rpg.energia_max(e)}  oro {e.oro}  nivel {e.nivel}  | {aviso}")
+    let cerca = e.criaturas |> filter(c => rpg.a_la_vista(j, c)) |> map(c => "{rpg.nombre_criatura(rpg.Config, c)} en ({c.x}, {c.y}), vida {c.vida}")
+    if len(cerca) > 0 { print("  ves: " + join(cerca, "; ")) }
+    if j.charla >= 0 {
+        let p = j.m.gente[j.charla]
+        print("  {p.nombre} ({p.rol}): " + match p.rol {
+            rpg.Alcalde => rpg.titulo_encargo(rpg.Config, e, rpg.oferta(rpg.Config, e, p.pueblo))
+            rpg.Mercader => join(rpg.tienda(rpg.Config, e, p.pueblo) |> map(o => "{o.nombre} {o.precio}"), ", ")
+            rpg.Curandera => "te curo por {rpg.precio_cura(e)} de oro"
+            rpg.Aldeano => rpg.Config.dichos[e.turno % len(rpg.Config.dichos)]
+        })
+    }
+}
+
+process mirar_bolsa
+    on   each(Line)
+    read Line, rpg.Partida
+= if trim(Line) == "bolsa" {
+    let b = rpg.Partida.e.bolsa
+    print(join(range(len(b)) |> map(i => "  {i}: {b[i].nombre} ({rpg.describir(b[i])})"), "\n"))
+}
+
+// Guardar: copiar el estado y escribir esa arena en su archivo.
+process copiar
+    on    changed(Guardar), changed(Salir)
+    read  rpg.Partida, Guardar, Salir
+    write rpg.Copia
+= if rpg.hay_partida(rpg.Partida) and (Guardar > 0 or Salir) { rpg.Copia = rpg.Partida.e }
+
+process escribir
+    on   changed(rpg.Copia)
+    read rpg.Copia, Salir
+= if rpg.Copia.nivel > 0 {
+    let ruta = rpg.ruta_partida(program_path(""), "demo.guardado")
+    unload rpg.Guardado to ruta
+    load rpg.Guardado from ruta
+    if Salir {
+        print("guardado en {ruta}")
+        exit()
+    }
+}
+
+init {
+    load rpg.Motor
+    load Consola
+    load rpg.Guardado from rpg.ruta_partida(program_path(""), "demo.guardado")
+    rpg.Config = mis_reglas()
+    let s = if len(Args) > 0 { int(Args[0]) else 1 } else { int(Now) }
+    let c = if len(Args) > 1 { int(Args[1]) else 0 } else { 0 }
+    rpg.Pedidos = if len(Args) == 0 and rpg.Copia.nivel > 0 { [rpg.Seguir(rpg.Copia)] } else { [rpg.Nueva(s, c)] }
+    start rpg.jugar
+    start cangrejos
+    start escuchar
+    start contar
+    start mirar_bolsa
+    start copiar
+    start escribir
+}

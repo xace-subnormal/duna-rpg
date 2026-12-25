@@ -1,0 +1,164 @@
+// Las pruebas del módulo:  dunac test
+
+use "rpg.duna"
+use "bot.duna"
+use lists
+
+const r: rpg.Reglas = rpg.reglas_base()
+
+// ¿Se llega al lado de (x, y) desde la llegada del mapa?
+fn alcanza(m: rpg.Mapa, d: []int, x: int, y: int) bool =
+    lists.any([(0, 1), (1, 0), (0, -1), (-1, 0)], p => d[(y + p.1) * m.ancho + x + p.0] >= 0)
+
+fn desde_la_llegada(m: rpg.Mapa) []int = rpg.distancias(m, m.y * m.ancho + m.x)
+
+fn mundo_bien(q: rpg.Reglas, s: int) bool = {
+    let m = rpg.mundo(q, s)
+    let d = desde_la_llegada(m)
+    len(m.sitios) == q.pueblos + q.mazmorras
+        and (m.sitios |> filter(p => p.pueblo) |> count) == q.pueblos
+        and lists.all(range(q.mazmorras), i => lists.any(m.sitios, p => not p.pueblo and p.indice == i))
+        and lists.all(m.sitios, p => alcanza(m, d, p.x, p.y))
+        and lists.all(m.gente, p => alcanza(m, d, p.x, p.y))
+}
+
+fn piso_bien(s: int, lugar: int) bool = {
+    let m = rpg.piso(r, s, lugar)
+    let d = desde_la_llegada(m)
+    let n = len(m.celdas)
+    let bajadas = range(n) |> filter(i => int(m.celdas[i]) == rpg.BAJADA) |> count
+    let final = rpg.piso_de(lugar) == rpg.pisos_de(r, rpg.mazmorra_de(lugar))
+    let f = m.sitios[0]
+    int(rpg.celda(m, m.x, m.y)) == rpg.SUBIDA and alcanza(m, d, f.x, f.y) and (f.x != m.x or f.y != m.y)
+        and bajadas == (if final { 0 } else { 1 })
+        and lists.all(range(n), i => {
+            let c = int(m.celdas[i])
+            (c != rpg.COFRE and c != rpg.FUENTE) or alcanza(m, d, i % m.ancho, i / m.ancho)
+        })
+}
+
+test "el mundo conecta todos los sitios y la gente" {
+    let malas: []int = range(60) |> filter(s => not mundo_bien(r, s))
+    assert(malas == [])
+}
+
+test "el mundo admite otras cantidades de pueblos y mazmorras" {
+    let casos = [(1, 1), (1, 3), (2, 2), (5, 4), (1, 8), (6, 1), (4, 12)]
+    let malos: [](int, int) = casos |> filter(c => not mundo_bien(r with { pueblos: c.0, mazmorras: c.1 }, 7))
+    assert(malos == [])
+}
+
+test "cada piso conecta la llegada, la bajada y los cofres" {
+    let lugares = [101, 102, 201, 202, 203, 301, 304, 401, 402, 405]
+    let malos: [](int, int) = range(400) |> map(i => (i / 10, lugares[i % 10])) |> filter(p => not piso_bien(p.0, p.1))
+    assert(malos == [])
+}
+
+test "la misma semilla da lo mismo, y otra, otro mundo" {
+    assert(rpg.mundo(r, 9) == rpg.mundo(r, 9))
+    assert(rpg.mundo(r, 9).celdas != rpg.mundo(r, 10).celdas)
+    let a = bot.jugar(r, bot.empezar(r, 3, 1), 150)
+    let b = bot.jugar(r, bot.empezar(r, 3, 1), 150)
+    assert(a.j.e == b.j.e)
+}
+
+test "el estado sigue sano en partidas largas" {
+    let ms: []bot.Marcha = range(6) |> map(i => bot.jugar(r, bot.empezar(r, 20 + i, i % 3), 600))
+    assert((ms |> filter(m => m.pasos < 0) |> count) == 0)
+    assert((ms |> map(m => m.j.e.bajas) |> sum) > 20)
+}
+
+test "abrir un estado guardado sigue igual" {
+    let j = bot.jugar(r, bot.empezar(r, 4, 0), 400).j
+    let k = rpg.abrir(r, j.e)
+    assert(k.m == j.m)
+    let a = rpg.Mover(1, 0)
+    assert(rpg.turno(r, k, a).e == rpg.turno(r, j, a).e)
+}
+
+test "los objetos: rareza, ranura y poder" {
+    let os: []rpg.Objeto = range(3000) |> map(i => rpg.objeto(r, i, 5, 0))
+    assert(lists.all(os, o => o.tipo >= 0 and o.precio > 0 and o.nombre != ""))
+    assert(lists.all(range(4), k => lists.any(os, o => o.rareza == k)))
+    let comunes = os |> filter(o => o.tipo <= rpg.ESCUDO and o.rareza == 0) |> count
+    let legendarios = os |> filter(o => o.rareza == 3) |> count
+    assert(comunes > legendarios * 4)
+}
+
+fn junto_a(j: rpg.Juego, rol: rpg.Rol) rpg.Juego = {
+    let i = lists.position(j.m.gente, p => p.rol == rol and p.pueblo == 0)
+    j with { charla: i }
+}
+
+test "la tienda cobra, entrega y no fia" {
+    let j = rpg.con_oro(rpg.nueva(r, 1, 0), 1000)
+    let cosas = rpg.tienda(r, j.e, 0)
+    let k = rpg.turno(r, junto_a(j, rpg.Mercader), rpg.Comprar(0))
+    assert(k.e.oro == j.e.oro - cosas[0].precio)
+    assert(len(k.e.bolsa) == len(j.e.bolsa) + 1)
+    assert(rpg.turno(r, j, rpg.Comprar(0)).e.oro == j.e.oro, "sin mercader no se compra")
+    let pobre = junto_a(rpg.con_oro(j, -9999), rpg.Mercader)
+    assert(len(rpg.turno(r, pobre, rpg.Comprar(0)).e.bolsa) == len(j.e.bolsa))
+    let v = rpg.turno(r, k, rpg.Vender(0))
+    assert(v.e.oro > k.e.oro and len(v.e.bolsa) == len(k.e.bolsa) - 1)
+}
+
+test "un encargo se acepta, se cumple y se cobra una vez" {
+    let j = rpg.turno(r, junto_a(rpg.nueva(r, 1, 0), rpg.Alcalde), rpg.Aceptar)
+    assert(len(j.e.misiones) == 1)
+    assert(len(rpg.turno(r, j, rpg.Aceptar).e.misiones) == 1, "uno a la vez")
+    assert(rpg.turno(r, j, rpg.Cobrar).e.oro == j.e.oro, "sin cumplir no se cobra")
+    let q = j.e.misiones[0]
+    let listo = j with { e: j.e with { misiones: [q with { van: q.meta }] } }
+    let k = rpg.turno(r, listo, rpg.Cobrar)
+    assert(k.e.oro == j.e.oro + q.oro)
+    assert(rpg.turno(r, k, rpg.Cobrar).e.oro == k.e.oro)
+}
+
+test "equipar, quitar y subir de nivel" {
+    let j = rpg.con_objeto(rpg.nueva(r, 1, 0), rpg.forjar(r, 1, r.objetos[3], 1, -99))
+    let k = rpg.turno(r, j, rpg.Usar(len(j.e.bolsa) - 1))
+    assert(k.e.equipo[rpg.ARMA].nombre == "Mandoble")
+    assert(len(k.e.bolsa) == len(j.e.bolsa))
+    assert(rpg.turno(r, k, rpg.Quitar(rpg.ARMA)).e.equipo[rpg.ARMA].tipo == -1)
+    let n = rpg.con_exp(j, rpg.exp_para(1))
+    assert(n.e.nivel == 2 and n.e.puntos == 3 and n.e.exp == 0)
+    assert(rpg.turno(r, n, rpg.Gastar(3)).e.at.vigor == n.e.at.vigor + 1)
+}
+
+test "indices fuera de rango no rompen nada" {
+    let j = junto_a(rpg.nueva(r, 1, 0), rpg.Mercader)
+    let as = [rpg.Usar(99), rpg.Usar(-1), rpg.Quitar(9), rpg.Tirar(50), rpg.Gastar(7), rpg.Comprar(99), rpg.Vender(99), rpg.Habil(8), rpg.Ir(-5, 900), rpg.Mover(0, 0)]
+    let malas: []rpg.Accion = as |> filter(a => rpg.turno(r, j, a).e.oro != j.e.oro)
+    assert(malas == [])
+}
+
+// ------------------------------------------------------------------ controles
+
+const sin_raton: MouseState = MouseState(x: 0.0)
+fn gesto(c: rpg.Control, ts: []string, ds: []Touch) (rpg.Gesto, rpg.Control) = rpg.leer(c, 0.016, ts, ds, sin_raton, 20.0)
+
+test "teclas: un paso al apretar y repite al mantener" {
+    let (a, c1) = gesto(rpg.control, ["d"], [])
+    let (b, c2) = gesto(c1, ["d"], [])
+    assert(a == rpg.Paso(1, 0))
+    assert(b == rpg.Nada)
+    let (e, _) = rpg.leer(c2, 0.3, ["d"], [], sin_raton, 20.0)
+    assert(e == rpg.Paso(1, 0))
+    assert(gesto(rpg.control, ["1"], []).0 == rpg.Boton("1"))
+}
+
+test "dedos: tocar senala y deslizar mueve" {
+    let (a, c1) = gesto(rpg.control, [], [Touch(7, 100.0, 80.0)])
+    let (b, _) = gesto(c1, [], [])
+    assert(a == rpg.Nada)
+    assert(b == rpg.Toque(100.0, 80.0))
+    let (p, c3) = gesto(c1, [], [Touch(7, 100.0, 40.0)])
+    assert(p == rpg.Paso(0, -1))
+    assert(gesto(c3, [], []).0 == rpg.Nada, "soltar tras deslizar no es un toque")
+}
+
+test "la partida va fuera de la carpeta que Android vacia" {
+    assert(rpg.ruta_partida("/data/user/0/app/files/programa", "p.rpg") == "/data/user/0/app/files/p.rpg")
+    assert(rpg.ruta_partida("/home/ana/juego", "p.rpg") == "/home/ana/juego/p.rpg")
+}
